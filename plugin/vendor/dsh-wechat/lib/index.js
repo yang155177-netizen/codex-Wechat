@@ -69,6 +69,8 @@ export function apply(ctx, rawConfig, { startPaused = false } = {}) {
   let stopped = false
   let fenced = startPaused
   let booting = true
+  let restoreRequested = false
+  let restoreTask = null
   const managementWork = new Set()
   let activeInteractions = 0
   let restartChannels = () => {}
@@ -95,7 +97,7 @@ export function apply(ctx, rawConfig, { startPaused = false } = {}) {
     try { return await handler(request, response) }
     finally { managementWork.delete(marker); finish() }
   }
-  const isBusy = () => booting || managementWork.size > 0 || activeInteractions > 0 || Boolean(loginTask) || Boolean(bridge?.isBusy())
+  const isBusy = () => booting || Boolean(restoreTask) || managementWork.size > 0 || activeInteractions > 0 || Boolean(loginTask) || Boolean(bridge?.isBusy())
   const resumeIngress = async () => {
     if (stopped) return
     fenced = false
@@ -155,6 +157,26 @@ export function apply(ctx, rawConfig, { startPaused = false } = {}) {
     // surfaces may answer and the first reply wins.
     watchesInteraction: (sessionId) => bridge?.watchesInteraction(sessionId) ?? false,
   })
+
+  // Availability may arrive during boot or an earlier restore. Coalesce it and
+  // retry after that pass, rather than racing two resumes for the same binding.
+  const requestRestore = () => {
+    if (stopped) return
+    restoreRequested = true
+    if (booting || restoreTask) return
+    restoreTask = (async () => {
+      while (restoreRequested && !stopped) {
+        restoreRequested = false
+        await bridge?.restoreFollowing()
+      }
+    })().catch(error => logger.warn?.('follow restoration failed:', error?.message ?? error))
+      .finally(() => {
+        restoreTask = null
+        if (restoreRequested && !stopped) requestRestore()
+      })
+  }
+  const removeAvailability = ctx.on('backend/available', requestRestore)
+  if (typeof removeAvailability === 'function') cleanups.push(removeAvailability)
 
   // Listeners are registered synchronously so no event is missed while the
   // credential loads and the first long poll starts.
@@ -626,6 +648,7 @@ export function apply(ctx, rawConfig, { startPaused = false } = {}) {
     const bootTask = boot().then(() => {
       booting = false
       if (stopped) throw new Error('WeChat plugin disposed during startup')
+      if (restoreRequested) requestRestore()
       resolveReady()
     }).catch((error) => {
       booting = false
@@ -655,6 +678,7 @@ export function apply(ctx, rawConfig, { startPaused = false } = {}) {
         channels.clear()
         await loginTask
         await Promise.all([...managementWork])
+        await restoreTask
         await bridge?.drain()
         try {
           await bridge?.disposeAll()

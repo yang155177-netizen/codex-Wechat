@@ -162,3 +162,6 @@ independent mode retains its existing scope notice.
   batch. Cleanup awaits local effects, outbound work and state persistence.
 - Follow restoration uses only the persisted session identity. It skips archived
   sessions and never creates a replacement conversation as a reload side effect.
+  Shared startup while the desktop is offline keeps WeChat and the local page
+  available. A later backend-ready event restores subscriptions; missing chats
+  produce visible errors without changing bindings or blocking healthy chats.

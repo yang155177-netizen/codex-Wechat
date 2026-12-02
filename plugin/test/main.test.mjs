@@ -5,8 +5,25 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { createApplication, resolveConfig, acquireLock } from '../host/main.mjs'
+import { protectStateDirectory } from '../host/private-state.mjs'
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
+test('shared offline startup keeps a persisted followed chat and restores subscription when desktop arrives',async t=>{
+  const f=fixture(t);let reconnect;
+  protectStateDirectory(f.stateDir);fs.mkdirSync(path.join(f.stateDir,'wechat'));
+  fs.writeFileSync(path.join(f.stateDir,'wechat','state.json'),JSON.stringify({version:2,sessions:{'p2p:fixture':'native'},follow:{'p2p:fixture':true}}));
+  Object.assign(f.rpc,{ownsBackend:false,reconnecting:true,ready:false,generation:0,onDisconnect(){},onReconnect(fn){reconnect=fn},async start(){},async subscribe(){},
+    async request(method,params){if(!this.ready)throw Error('offline');f.calls.push({method,params});if(method==='thread/read')return {thread:{id:'native',cwd:f.cwd,status:{type:'idle'},turns:[]}};return {}}
+  });
+  f.catalog.threads=options=>options?.archived?[]:[{id:'native',cwd:f.cwd,title:'Followed'}];
+  const app=await createApplication({...f.config,wechat:{autoLogin:false,logLevel:'silent'}},{rpc:f.rpc,catalog:f.catalog});t.after(()=>app.close());
+  assert.equal(app.host.available,false);assert.equal(app.host.tools.has('wechat_chat_info'),true);
+  assert.equal((await call(app,'/dsh-wechat/api/status',{headers:{Authorization:'Bearer '+app.web.token}})).status,200);
+  f.rpc.ready=true;f.rpc.generation++;await reconnect({generation:f.rpc.generation});
+  for(let i=0;i<20&&!app.host.live.has('native');i++)await tick();
+  assert.equal(app.host.live.has('native'),true);assert.equal(f.calls.some(c=>['thread/start','turn/start'].includes(c.method)),false);
+  const stored=JSON.parse(fs.readFileSync(path.join(f.stateDir,'wechat','state.json'),'utf8'));assert.equal(stored.sessions['p2p:fixture'],'native');
+});
 test('configuration reload preserves host and waits for tasks before replacing plugin and media root',async t=>{
   const f=fixture(t),file=path.join(f.base,'config.json'),events=[];
   const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
@@ -17,11 +34,11 @@ test('configuration reload preserves host and waits for tasks before replacing p
   const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,applyWechat,reloadIntervalMs:60000});t.after(()=>app.close());
   await app.reload.check();const origin=app.web.origin;
   const agent={active:{},queue:[]};app.host.live.set('busy',agent);
-  const next={...initial,wechat:{progress:'off',media:{dir:path.join(f.base,'media')}}};fs.writeFileSync(file,JSON.stringify(next));
+  const next={...initial,wechat:{progress:'off',media:{dir:path.join(f.base,'media'),maxOutboundBytes:1024}}};fs.writeFileSync(file,JSON.stringify(next));
   await app.reload.check();assert.equal(app.reload.status.state,'pending');assert.deepEqual(events,['start:brief']);
   app.host.live.delete('busy');await app.reload.check();
   assert.deepEqual(events,['start:brief','stop:brief','start:off','resume']);assert.equal(app.config.wechat.progress,'off');
-  assert.equal(app.host.mediaDir,next.wechat.media.dir);assert.equal(app.web.origin,origin);assert.equal(f.closeCount,0);
+  assert.equal(app.host.mediaDir,next.wechat.media.dir);assert.equal(app.host.maxOutboundBytes,1024);assert.equal(app.web.origin,origin);assert.equal(f.closeCount,0);
   const settings=JSON.parse((await call(app,'/api/settings',{headers:{Authorization:'Bearer '+app.web.token}})).text);
   assert.equal(settings.configuration.revision,1);
   await app.close();assert.equal(f.closeCount,1);assert.equal(events.at(-1),'stop:off');
@@ -93,6 +110,7 @@ test('offline backend defers reload without pausing the working WeChat ingress',
   app.host.available=true;await app.reload.check();assert.equal(app.reload.status.state,'idle');assert.equal(paused,false);
 });
 test('host validates WeChat settings before plugin fallback can select unrelated state',()=>{
+  assert.throws(()=>resolveConfig({wechat:{media:{maxOutboundBytes:Number.MAX_SAFE_INTEGER+1}}}),/大小限制/)
   assert.throws(()=>resolveConfig({wechat:{progress:'not-a-mode'}}),/progress/)
   assert.throws(()=>resolveConfig({wechat:[]}),/微信/)
   assert.equal(resolveConfig({wechat:{enabled:'false'}}).wechat.enabled,false)

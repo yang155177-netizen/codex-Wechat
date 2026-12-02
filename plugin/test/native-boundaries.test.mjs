@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm, open, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createContext } from '../host/context.mjs'
 import { CodexHost } from '../host/codex-host.mjs'
 
-async function fixture(t, {httpOnly=false,customMedia=false}={}) {
+async function fixture(t, {httpOnly=false,customMedia=false,maxOutboundBytes}={}) {
   const directory=await mkdtemp(path.join(os.tmpdir(),'cw-boundaries-'))
   const project=path.join(directory,'project'),stateDir=path.join(directory,'state')
   const media=customMedia?path.join(directory,'自定义附件'):path.join(stateDir,'wechat','media')
@@ -31,7 +31,7 @@ async function fixture(t, {httpOnly=false,customMedia=false}={}) {
   const ctx=createContext()
   const catalog={listWorkspaces:()=>[{path:project,title:'Fixture'}],
     threads:()=>[{id:'native-old',cwd:project,title:'Old fixture'}],readMessages:()=>[]}
-  const host=new CodexHost(ctx,{rpc,catalog,stateDir,mediaDir:media,web:{origin:'http://127.0.0.1:43210',token:'test-only-token'}})
+  const host=new CodexHost(ctx,{rpc,catalog,stateDir,mediaDir:media,maxOutboundBytes,web:{origin:'http://127.0.0.1:43210',token:'test-only-token'}})
   await host.start()
   t.after(async()=>{await host.close();await ctx.dispose();await rm(directory,{recursive:true,force:true})})
   async function active(input={content:[{type:'text',text:'test'}]}) {
@@ -98,6 +98,14 @@ test('outside images and untrusted file types cannot become localImage input',as
   const inside=path.join(media,'file.txt');await writeFile(inside,'fixture')
   assert.deepEqual(host.imageInputs([{type:4,path:inside}]),[])
 })
+
+test('configured outbound size permits a 51 MiB file and rejects files above the chosen limit',async t=>{
+  const size=51*1024*1024;const {host,ctx,project,active}=await fixture(t,{maxOutboundBytes:size});const agent=await active();
+  const file=path.join(project,'synthetic-large.bin'),handle=await open(file,'w');await handle.truncate(size);await handle.close();
+  let sent=0;ctx.get('tools').register({name:'wechat_send_file',execute:async args=>{sent++;return (await stat(args.path)).size}});
+  assert.equal(await host.callTool(agent.id,'wechat_send_file',{path:file}),size);
+  host.maxOutboundBytes=size-1;await assert.rejects(host.callTool(agent.id,'wechat_send_file',{path:file}),/Invalid|limit|大小/);assert.equal(sent,1);
+});
 
 test('configured media directory supports image input and frozen attachment return',async t=>{
   const {host,ctx,media,directory,active,calls}=await fixture(t,{customMedia:true})

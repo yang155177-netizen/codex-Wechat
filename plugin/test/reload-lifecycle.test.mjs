@@ -45,13 +45,13 @@ test('bridge remains busy through final delivery and state persistence, then bec
 
 async function pluginSetup(options = {}) {
   const temp = await createTempStore({ logLevel: 'silent', autoLogin: false, ...options.config })
-  const harness = createFakeHarness()
+  const harness = createFakeHarness(options.harness)
   let dispose, route
   harness.ctx.effect = body => { dispose = body(); return dispose }
   harness.services.set('tools', { register: () => () => {} })
   harness.services.set('connection', { requestRejection: () => undefined })
   harness.services.set('webServer', { register: value => { route = value.handler; return () => {} } })
-  await options.prepare?.(temp)
+  await options.prepare?.(temp, harness)
   const lifecycle = apply(harness.ctx, temp.config, { startPaused: options.startPaused })
   await lifecycle.ready
   return { ...temp, harness, lifecycle, get route() { return route }, cleanup: async () => { await dispose(); await temp.cleanup() } }
@@ -314,4 +314,80 @@ test('paused ready instance routes replayed followed results through each bot tr
     await waitFor(() => sent.length === 2)
     assert.deepEqual(sent, [{ token: 'fake-first', text: 'answer-first' }, { token: 'fake-second', text: 'answer-second' }])
   } finally { await env.cleanup(); ILinkClient.prototype.sendText = originalSend }
+})
+
+test('offline shared startup retains followed bindings and restores them on availability, never after disposal', async () => {
+  const capabilities = { settingsManagedByDesktop: true, available: false }
+  const restoring = gate(), release = gate()
+  let resumes = 0
+  const env = await pluginSetup({
+    harness: { services: { backendCapabilities: capabilities } },
+    prepare: async (temp, harness) => {
+      await temp.store.setSession('p2p:user', 'existing')
+      await temp.store.setFollow('p2p:user', true)
+      const resume = harness.registry.resume.bind(harness.registry)
+      harness.registry.resume = async args => { resumes++; if (!capabilities.available) throw new Error('desktop offline'); restoring.resolve(); await release.promise; return resume(args) }
+    },
+  })
+  try {
+    assert.equal(resumes, 0)
+    assert.equal(env.lifecycle.isBusy(), false)
+    capabilities.available = true
+    env.harness.emit('backend/available')
+    await restoring.promise
+    assert.equal(env.lifecycle.isBusy(), true)
+    assert.equal(await env.lifecycle.quiesce(), false)
+    release.resolve()
+    await waitFor(() => env.harness.agents.length === 1)
+    await waitFor(() => !env.lifecycle.isBusy())
+    assert.equal(env.harness.agents[0].session.id, 'existing')
+    assert.equal(env.harness.agents[0].followups.length, 0)
+    assert.equal(env.store.sessionFor('p2p:user'), 'existing')
+  } finally { release.resolve(); await env.cleanup() }
+  env.harness.emit('backend/available')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(resumes, 1)
+})
+
+test('one missing followed chat logs an error without blocking healthy subscriptions or changing bindings', async () => {
+  const env = await pluginSetup({ prepare: async (temp, harness) => {
+    for (const id of ['missing', 'healthy']) {
+      await temp.store.setSession(`p2p:${id}`, id)
+      await temp.store.setFollow(`p2p:${id}`, true)
+    }
+    const resume = harness.registry.resume.bind(harness.registry)
+    harness.registry.resume = args => args.resumeSessionId === 'missing' ? Promise.reject(new Error('chat missing')) : resume(args)
+  } })
+  try {
+    assert.deepEqual(env.harness.agents.map(a => a.session.id), ['healthy'])
+    assert.equal(env.store.sessionFor('p2p:missing'), 'missing')
+    // The plugin store has its own snapshot; its public error route exposes failures.
+    let body
+    await env.route({ method: 'GET', url: '/dsh-wechat/api/errors', headers: {} }, { writeHead() {}, end(value) { body = JSON.parse(value) } })
+    assert.ok(body.entries.some(entry => JSON.stringify(entry).includes('chat missing')))
+  } finally { await env.cleanup() }
+})
+
+test('availability during boot does not duplicate restores and restoring stays busy through resume', async () => {
+  const release = gate(), entered = gate()
+  let resumes = 0, harnessRef
+  const setup = pluginSetup({ prepare: async (temp, harness) => {
+    harnessRef = harness
+    await temp.store.setSession('p2p:user', 'existing')
+    await temp.store.setFollow('p2p:user', true)
+    const resume = harness.registry.resume.bind(harness.registry)
+    harness.registry.resume = async args => { resumes++; entered.resolve(); await release.promise; return resume(args) }
+  } })
+  await entered.promise
+  harnessRef.emit('backend/available')
+  harnessRef.emit('backend/available')
+  release.resolve()
+  const env = await setup
+  try {
+    await waitFor(() => !env.lifecycle.isBusy())
+    assert.equal(resumes, 1)
+    env.harness.emit('backend/available')
+    await waitFor(() => !env.lifecycle.isBusy())
+    assert.equal(resumes, 1)
+  } finally { await env.cleanup() }
 })

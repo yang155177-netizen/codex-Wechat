@@ -19,6 +19,7 @@ import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
 import { normalizeConfig as normalizeWechatConfig } from '../vendor/dsh-wechat/lib/config.js'
 
 export const VERSION='0.6.0'
+const outboundLimit=config=>config.wechat?.media?.maxOutboundBytes??50*1024*1024
 export function defaultStateDir(){return path.join(process.env.LOCALAPPDATA??path.join(homedir(),'.local','state'),'codex-Wechat-Plugin')}
 export function resolveConfig(input={}){
   if(!input||Array.isArray(input)||typeof input!=='object')throw Error('配置必须是 JSON 对象')
@@ -34,6 +35,7 @@ export function resolveConfig(input={}){
   const port=input.port??0;if(!Number.isInteger(port)||port<0||port>65535)throw Error('无效端口')
   if(input.wechat?.media?.dir!=null&&(typeof input.wechat.media.dir!=='string'||!path.isAbsolute(input.wechat.media.dir)))throw Error('附件目录必须使用完整路径')
   const wechat=input.wechat===false?false:normalizeWechatConfig({autoLogin:false,qrInCard:true,...input.wechat,stateDir:path.join(stateDir,'wechat'),logLevel:input.wechat?.logLevel??'error'})
+  if(wechat!==false&&!Number.isSafeInteger(wechat.media.maxOutboundBytes))throw Error('发送文件大小限制必须是安全整数')
   const mediaDir=resolvePaths({...wechat,stateDir:path.join(stateDir,'wechat')}).media
   const native=path.join(process.env.APPDATA??'', 'npm','node_modules','@openai','codex','node_modules','@openai','codex-win32-x64','vendor','x86_64-pc-windows-msvc','bin','codex.exe')
   return {...input,wechat,stateDir,codexHome,mediaDir,port,defaultPermission:input.defaultPermission??'read-only',executable:input.executable??(process.platform==='win32'&&existsSync(native)?native:'codex')}
@@ -96,7 +98,7 @@ export async function createApplication(input={},dependencies={}){
     const desktopProjects=rpc.ownsBackend===false?new DesktopProjects({catalog,getConnection:()=>({
       ready:rpc.ready,generation:rpc.generation??0,...(rpc.current?.desktopLaunch??rpc.desktopLaunch??{}),
     })}):null
-    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,defaultModel:config.model,defaultPermission:config.defaultPermission,web,desktopProjects})
+    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,maxOutboundBytes:outboundLimit(config),defaultModel:config.model,defaultPermission:config.defaultPermission,web,desktopProjects})
     unregister=registerMcp(ctx,host,web)
     if(host.shared)unregisterDesktop=registerDesktopMcp(ctx,host,web)
     ctx.get('tools').register({name:'wechat_ask_user',description:'Ask the owner a concise question with optional choices; wait for the answer in WeChat or the local page.',
@@ -128,10 +130,10 @@ export async function createApplication(input={},dependencies={}){
           try{
             pluginHealthy=false;await oldScope?.dispose();pluginScope=null;plugin=null
             if(signal.aborted)return false
-            host.mediaDir=next.mediaDir
+            host.mediaDir=next.mediaDir;host.maxOutboundBytes=outboundLimit(next)
             try{await mount(next,true);config=next}
             catch(error){
-              host.mediaDir=previous.mediaDir
+              host.mediaDir=previous.mediaDir;host.maxOutboundBytes=outboundLimit(previous)
               if(!signal.aborted)await mount(previous,true)
               throw error
             }

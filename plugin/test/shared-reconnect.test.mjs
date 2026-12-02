@@ -41,12 +41,15 @@ test('replacement never replays observations from a disconnected generation',asy
 
 test('desktop can start offline and reject work until the same service connects',async t=>{
   const {host,rpc,ctx,calls}=await fixture(t,{online:false})
+  assert.equal(ctx.get('backendCapabilities').available,false)
+  let availableEvents=0;ctx.on('backend/available',()=>{availableEvents++;assert.equal(host.available,true)})
   assert.equal(host.closed,false)
   assert.match(ctx.get('hostApi').settings().desktopConcurrency,/等待|断开|连接中/)
   await assert.rejects(()=>host.create({meta:{cwd:'/project'}}),/桌面|连接/)
   await assert.rejects(()=>host.resume({resumeSessionId:'native'}),/桌面|连接/)
   assert.equal(calls.length,0)
-  await rpc.connect();const handle=await host.resume({resumeSessionId:'native'})
+  await rpc.connect();assert.equal(ctx.get('backendCapabilities').available,true);assert.equal(availableEvents,1)
+  const handle=await host.resume({resumeSessionId:'native'})
   handle.agent.followup({role:'user',content:[{type:'text',text:'now'}]});await tick()
   assert.equal(calls.filter(c=>c.method==='turn/start').length,1)
 })

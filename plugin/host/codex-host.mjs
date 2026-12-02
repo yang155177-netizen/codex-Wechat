@@ -14,9 +14,11 @@ const message=text=>({role:'assistant',content:[{type:'text',text}]})
 const BRIDGE_GUIDANCE='通过本地页面或微信服务用户。需要等待用户回答时优先使用 wechat_ask_user 工具；文件回传使用 wechat_send_file。所有执行仍遵循当前原生权限和审批。'
 
 export class CodexHost {
-  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),defaultModel=null,defaultPermission='read-only',web=null,desktopProjects=null}) {
+  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),maxOutboundBytes=50*1024*1024,defaultModel=null,defaultPermission='read-only',web=null,desktopProjects=null}) {
     this.ctx=ctx;this.rpc=rpc;this.shared=rpc.ownsBackend===false;this.catalog=catalog;this.stateDir=stateDir
     this.mediaDir=path.resolve(mediaDir)
+    if(!Number.isSafeInteger(maxOutboundBytes)||maxOutboundBytes<1)throw Error('Invalid outbound file limit')
+    this.maxOutboundBytes=maxOutboundBytes
     this.desktopProjects=desktopProjects
     this.defaultModel=defaultModel;this.defaultPermission=defaultPermission;this.web=web
     this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.toolSignals=new AsyncLocalStorage();this.models=[]
@@ -33,14 +35,13 @@ export class CodexHost {
   }
   persist(){const temp=this.statePath+'.tmp';writeFileSync(temp,JSON.stringify(this.saved),{mode:0o600});renameSync(temp,this.statePath)}
   installServices(){
-    const ctx=this.ctx
-    ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared,sharedSettings:this.shared})
+    const ctx=this.ctx,host=this
+    ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared,sharedSettings:this.shared,get available(){return host.available&&!host.closed}})
     if(this.shared)ctx.set('sharedSettings',{current:id=>this.sharedChoices.get(id)??null,read:id=>this.readSharedSettings(id),update:(id,patch)=>this.updateSharedSettings(id,patch)})
     ctx.set('agents',{create:args=>this.create(args),resume:args=>this.resume(args),get:id=>this.live.get(id),
       list:()=>[...this.live.values()],roots:()=>[...this.live.values()],currentInitiator:()=>this.initiator.getStore()})
     ctx.set('sessions',{get:id=>this.live.get(id)?.session,list:()=>[...this.live.values()].map(a=>a.session)})
     ctx.set('tools',{register:tool=>{if(this.tools.has(tool.name))throw Error('Duplicate tool');this.tools.set(tool.name,tool);return()=>this.tools.delete(tool.name)}})
-    const host=this
     ctx.set('workspaceRegistry',{
       list:()=>this.catalog.listWorkspaces().map(p=>({...p,sessionIds:this.threadRows().filter(t=>normalize(t.cwd)===normalize(p.path)).map(t=>t.id)})),
       create:(p,title)=>this.registerWorkspace(p,title),
@@ -186,7 +187,7 @@ export class CodexHost {
         this.detach(agent)
       }
     }
-    if(current())this.available=true
+    if(current()){this.available=true;await this.ctx.emit('backend/available')}
   }
   threadRows(){
     const timestamp=value=>typeof value==='number'&&value<1e12?value*1000:value
@@ -520,9 +521,10 @@ export class CodexHost {
       const privateNames=new Set(['.git','.codex','.ssh','.aws','.azure','.kube','.gnupg','.npmrc','.pypirc','.netrc','_netrc','config.toml','auth.json','credentials.json','credentials','id_rsa','id_ed25519'])
       const tail=/^[a-z]:/i.test(file)?file.slice(2):file
       if(tail.includes(':')||file.split(/[\\/]/).some(part=>privateNames.has(part.toLowerCase())||part.toLowerCase().startsWith('.env')||/\.(?:pem|key|pfx|p12|keystore)$/i.test(part)))throw Error('拒绝发送凭据或私有配置')
-      const stat=lstatSync(given);if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1||stat.size>50*1024*1024||normalize(given)!==normalize(file))throw Error('Invalid output file')
+      const stat=lstatSync(given);if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1||stat.size>this.maxOutboundBytes||normalize(given)!==normalize(file))throw Error('Invalid output file')
+      const snapshot=readFileSync(file);if(snapshot.length>this.maxOutboundBytes)throw Error('Invalid output file size')
       const folder=path.join(this.stateDir,'outbound',randomUUID());mkdirSync(folder,{recursive:true,mode:0o700})
-      const frozen=path.join(folder,path.basename(file));writeFileSync(frozen,readFileSync(file),{mode:0o600})
+      const frozen=path.join(folder,path.basename(file));writeFileSync(frozen,snapshot,{mode:0o600})
       args={...args,path:frozen}
     }
     return this.toolSignals.run(signal,()=>this.initiator.run(agent,()=>tool.execute(args)))

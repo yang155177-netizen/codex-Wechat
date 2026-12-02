@@ -297,27 +297,43 @@ export class WechatBridge {
     while (this.#activeWork.size) await Promise.all([...this.#activeWork])
   }
 
-  /** Reattach followed sessions so their native event subscriptions survive reload. */
-  async restoreFollowing() {
-    for (const [key, enabled] of Object.entries(this.store.state.follow ?? {})) {
-      const sessionId = this.store.sessionFor(key)
-      if (!enabled || !sessionId || this.isArchived(sessionId)) continue
-      const registry = this.agents
-      if (!registry) throw new Error('dsh-wechat: agents service unavailable while restoring follow')
-      const live = registry.get(sessionId)
-      if (live) {
-        this.#registerChannelPrompt(live.ctx)
-        this.#chatOf.set(sessionId, key)
-        continue
+  #restoring = null
+
+  /** Restore exact bindings independently; an offline desktop is recoverable. */
+  restoreFollowing() {
+    if (this.#restoring) return this.#restoring
+    const task = this.#work(async () => {
+      for (const [key, enabled] of Object.entries(this.store.state.follow ?? {})) {
+        if (service(this.ctx, 'backendCapabilities')?.available === false) return
+        const sessionId = this.store.sessionFor(key)
+        if (!enabled || !sessionId) continue
+        try {
+          if (this.isArchived(sessionId)) continue
+          const registry = this.agents
+          if (!registry) throw new Error('agents service unavailable while restoring follow')
+          const live = registry.get(sessionId)
+          if (live) {
+            this.#registerChannelPrompt(live.ctx)
+            this.#chatOf.set(sessionId, key)
+            continue
+          }
+          const presetId = await this.resolveAgentPreset()
+          const handle = await registry.resume({
+            resumeSessionId: sessionId,
+            ...(this.#agentOptions(key) ? { agentOptions: this.#agentOptions(key) } : {}),
+            setup: async agentCtx => { await this.#mountPreset(agentCtx, presetId) },
+          })
+          this.#track(handle, key)
+        } catch (error) {
+          const detail = `恢复微信跟随会话 ${sessionId} 失败（保留原绑定）：${error?.message ?? error}`
+          this.logger.warn?.(detail)
+          this.store.noteError(detail)
+        }
       }
-      const presetId = await this.resolveAgentPreset()
-      const handle = await registry.resume({
-        resumeSessionId: sessionId,
-        ...(this.#agentOptions(key) ? { agentOptions: this.#agentOptions(key) } : {}),
-        setup: async agentCtx => { await this.#mountPreset(agentCtx, presetId) },
-      })
-      this.#track(handle, key)
-    }
+    })
+    this.#restoring = task
+    void task.then(() => { this.#restoring = null }, () => { this.#restoring = null })
+    return task
   }
 
   #clients
