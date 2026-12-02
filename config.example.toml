@@ -5,6 +5,9 @@
 executable = 'C:\path\to\native\codex.exe'
 isolated_config = true
 http_only = true
+desktop_projects = true
+# Optional: custom Codex home directory for the read-only desktop catalog.
+# home = 'D:\Private\Codex'
 # Optional: use a model available to your Codex account.
 # model = "your-available-model"
 

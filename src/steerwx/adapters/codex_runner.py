@@ -169,7 +169,7 @@ def run_task(
         raise ValueError("INVALID_CODEX_REQUEST")
     executable = find_codex(config.codex_executable) if config.codex_executable else find_codex()
     command = [str(executable), "exec", "--json", "--sandbox", "read-only",
-               "-c", 'approval_policy="never"', "--color", "never", "-C", str(project)]
+               "-c", 'approval_policy="never"', "--skip-git-repo-check", "--color", "never", "-C", str(project)]
     if os.name == "nt":
         command += ["-c", "allow_login_shell=false"]
         if config.codex_isolated:

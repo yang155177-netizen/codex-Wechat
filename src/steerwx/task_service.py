@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from dataclasses import replace
 
 from steerwx.adapters.codex_runner import run_task
 from steerwx.config import resolve_configured_project
@@ -14,11 +15,19 @@ from steerwx.dialogue import Dialogue
 
 
 class TaskService:
-    def __init__(self, store, config, runner=run_task):
+    def __init__(self, store, config, runner=run_task, *, desktop_catalog=None, command_runner=None):
         self.store, self.config, self.runner = store, config, runner
         self.stop_event = threading.Event()
         self.worker = None
         self.input_lock = threading.RLock()
+        self.desktop = None
+        if desktop_catalog is not None or config.desktop_projects:
+            from steerwx.desktop_dialogue import DesktopAccess
+            if desktop_catalog is None:
+                from steerwx.desktop_catalog import DesktopCatalog
+                desktop_catalog = DesktopCatalog(config.codex_home)
+            self.desktop = DesktopAccess(self, desktop_catalog)
+        self.command_runner = command_runner
         self.dialogue = Dialogue(self)
 
     def start(self):
@@ -126,6 +135,7 @@ class TaskService:
         directory = self.store.home/'tasks'/t['id']
         directory.mkdir(parents=True, exist_ok=True)
         service = self
+        executing = t['state'] == 'executing'
         class Cancellation:
             def is_set(self):
                 row = service.store.get(t['id'])
@@ -134,6 +144,12 @@ class TaskService:
             root = resolve_configured_project(self.config, t['project'])
             if str(root) != t['root']:
                 raise ValueError('项目目录已变化')
+            if executing:
+                from steerwx.execution_service import execute_approved
+                execute_approved(self, t, directory, Cancellation())
+                current = self.store.get(t['id'])
+                self.store.enqueue(t['owner'], self.dialogue.notification(current), key=f'executed:{t["id"]}')
+                return True
             if t['kind'] == 'natural':
                 routed = self.dialogue.prepare(t, directory, Cancellation())
                 if routed is None:
@@ -143,6 +159,15 @@ class TaskService:
                 t = routed
                 root = resolve_configured_project(self.config, t['project'])
             prompt, before, schema_path = t['prompt'], None, None
+            if str(root) != t['root']:
+                raise ValueError('项目目录已变化，请重新提交请求')
+            task_config = replace(self.config, projects={t['project']: Path(t['root'])})
+            if t['kind'] == 'execute':
+                from steerwx.execution import COMMAND_SCHEMA
+                from steerwx.execution_service import planning_prompt
+                schema_path = directory/'command-schema.json'
+                atomic_json(schema_path, COMMAND_SCHEMA)
+                prompt = planning_prompt(prompt)
             if t['kind'] == 'write':
                 before = snapshot(root)
                 atomic_json(directory/'snapshot.json', before)
@@ -153,7 +178,7 @@ class TaskService:
                           'Use paths relative to this project. No deletes, renames, binary files or new directories. '
                           'Maximum 20 files, 256 KiB each, 1 MiB total. Changes will be reviewed by the owner.\n'
                           'Known editable files: '+json.dumps(sorted(before), ensure_ascii=False)+'\nUser request:\n'+prompt)
-            result = self.runner(self.config, t['project'], prompt, directory,
+            result = self.runner(task_config, t['project'], prompt, directory,
                                  session_id=t.get('session_id'), cancel_event=Cancellation(), output_schema=schema_path)
             fields = {'state':result.state, 'summary':result.message[:700], 'session_id':result.session_id, 'returncode':result.returncode}
             if result.result_path and Path(result.result_path).is_file():
@@ -171,6 +196,9 @@ class TaskService:
                               proposal_hash=hashlib.sha256((directory/'proposal.json').read_bytes()).hexdigest(),
                               review_artifact=self.store.register_artifact(t['id'], t['owner'], review_path),
                               summary='等待审批；15分钟内有效。文件：'+', '.join(c['path'] for c in proposal['changes']))
+            elif result.ok and t['kind'] == 'execute':
+                from steerwx.execution_service import freeze_execution
+                fields.update(freeze_execution(self, t, directory, result))
             self.store.update(t['id'], **fields)
         except Exception as exc:
             (directory/'failure.txt').write_text(f'{type(exc).__name__}: {exc}', encoding='utf8')
@@ -184,5 +212,8 @@ class TaskService:
             text += f'\n阅读修改后：/approve {t["id"]}\n拒绝：/reject {t["id"]}'
         if current.get('natural'):
             text = self.dialogue.notification(current)
-        self.store.enqueue(t['owner'], text, key=f'finished:{t["id"]}')
+        self.store.enqueue(t['owner'], text, key=f'{"executed" if executing else "finished"}:{t["id"]}')
+        if current['state'] == 'awaiting_execution_approval' and current.get('execution_preview_truncated'):
+            self.store.enqueue(t['owner'], '完整待执行命令，请阅读后再确认。',
+                               key=f'command-review:{t["id"]}', artifact=current['review_artifact'])
         return True

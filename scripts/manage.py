@@ -74,7 +74,7 @@ def setup(project, name='demo', codex=None, model=None):
     executable = find_codex(codex)
     q = lambda value: json.dumps(str(value), ensure_ascii=False)
     content = ('[paths]\ncode_root = ' + q(project.parent) + '\n\n[codex]\nexecutable = ' + q(executable)
-               + '\nisolated_config = true\nhttp_only = true\n')
+               + '\nisolated_config = true\nhttp_only = true\ndesktop_projects = true\n')
     if model:
         content += 'model = ' + q(model) + '\n'
     content += '\n[projects.' + q(name) + ']\nroot = ' + q(project) + '\n'

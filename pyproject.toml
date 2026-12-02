@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "codex-wechat"
-version = "0.4.1"
+version = "0.5.0"
 description = "Use WeChat to run independent local Codex tasks with reviewed file changes."
 readme = "README.md"
 requires-python = ">=3.11"

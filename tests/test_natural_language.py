@@ -19,7 +19,7 @@ def intent(**changes):
 
 
 def test_valid_actions_and_schema(routing):
-    actions = {"analyze", "write", "tasks", "status", "result", "file", "cancel", "reject", "project", "new_chat", "clarify"}
+    actions = {"analyze", "write", "execute", "tasks", "status", "result", "file", "cancel", "reject", "project", "projects", "chats", "chat", "new_chat", "clarify"}
     schema = routing.INTENT_SCHEMA
     assert schema["type"] == "object"
     assert schema["additionalProperties"] is False
@@ -37,7 +37,7 @@ def test_valid_actions_and_schema(routing):
     json.dumps({**intent(), "command": "echo unsafe"}),
     json.dumps({**intent(), "action": "approve"}),
     json.dumps({**intent(), "action": "APPROVE"}),
-    json.dumps({**intent(), "action": "execute"}),
+    json.dumps({**intent(), "action": "approve_execution"}),
     json.dumps({**intent(), "action": " analyze "}),
     json.dumps({**intent(), "project": None}),
     json.dumps({**intent(), "target": 123}),
@@ -54,6 +54,8 @@ def test_invalid_model_output_fails_closed(routing, raw):
 
 @pytest.mark.parametrize("text,action", [
     ("确认修改", "approve"), ("同意修改", "approve"), ("批准修改", "approve"), ("确认应用", "approve"),
+    ("确认执行", "approve_execution"), ("拒绝执行", "reject_execution"),
+    ("有哪些项目", "projects"), ("有哪些聊天", "chats"),
     ("拒绝修改", "reject"), ("不要修改", "reject"),
     ("取消当前任务", "cancel"), ("停止当前任务", "cancel"), ("取消任务", "cancel"), ("停止任务", "cancel"),
     ("查看任务", "tasks"), ("有哪些任务", "tasks"),
@@ -88,6 +90,6 @@ def test_prompt_keeps_user_text_and_metadata_as_json_data(routing):
     tasks = [{"id": "a" * 32, "state": "done", "project": "demo"}]
     prompt = routing.route_prompt(text, "demo", ["demo", "other"], tasks)
     data = json.loads(prompt.split("\nINPUT_JSON:\n", 1)[1])
-    assert data == {"text": text, "project": "demo", "projects": ["demo", "other"], "tasks": tasks}
+    assert data == {"text": text, "project": "demo", "projects": ["demo", "other"], "tasks": tasks, "chats": []}
     assert "approve" in prompt and "clarify" in prompt
     assert "只读" in prompt and "不得调用工具" in prompt

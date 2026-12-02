@@ -124,6 +124,7 @@ def test_windows_readonly_uses_compatible_shell_guidance(monkeypatch, tmp_path, 
     assert 'never bypass' in instructions
     assert command[command.index('--sandbox') + 1] == 'read-only'
     assert 'approval_policy="never"' in command
+    assert '--skip-git-repo-check' in command
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows compatibility configuration")

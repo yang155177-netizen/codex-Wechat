@@ -42,6 +42,9 @@ class TaskStore:
                 CREATE TABLE IF NOT EXISTS controls (
                   owner TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL,
                   target TEXT NOT NULL, reply TEXT, PRIMARY KEY(owner,source));
+                CREATE TABLE IF NOT EXISTS desktop_state (
+                  owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                  PRIMARY KEY(owner,key));
             ''')
 
     @contextmanager
@@ -102,8 +105,19 @@ class TaskStore:
             generation = row['generation'] if row else 0
             if reset or row is None or row['project'] != project:
                 generation += 1
+                db.execute('DELETE FROM desktop_state WHERE owner=?', (owner,))
             db.execute('INSERT OR REPLACE INTO dialogues VALUES (?,?,?)', (owner, project, generation))
             return {'project': project, 'generation': generation}
+
+    def get_desktop(self, owner, key):
+        with self.connect() as db:
+            row = db.execute('SELECT value FROM desktop_state WHERE owner=? AND key=?', (owner, key)).fetchone()
+            return json.loads(row['value']) if row else None
+
+    def set_desktop(self, owner, key, value):
+        with self.connect() as db:
+            db.execute('INSERT OR REPLACE INTO desktop_state VALUES (?,?,?)',
+                       (owner, key, json.dumps(value, ensure_ascii=False)))
 
     def control(self, owner, source):
         with self.connect() as db:
@@ -125,11 +139,34 @@ class TaskStore:
             return db.execute("SELECT 1 FROM outbox WHERE id=? AND owner=? AND state='accepted_unconfirmed'",
                               ('finished:'+task_id, owner)).fetchone() is not None
 
+    @staticmethod
+    def _execution_preview_ready(db, row, owner):
+        sent = db.execute("SELECT 1 FROM outbox WHERE id=? AND owner=? AND state='accepted_unconfirmed'",
+                          ('finished:'+row['id'], owner)).fetchone()
+        if not sent:
+            return False
+        payload = json.loads(row['payload'])
+        if payload.get('execution_preview_truncated'):
+            return db.execute("SELECT 1 FROM outbox WHERE owner=? AND artifact=? AND state='accepted_unconfirmed'",
+                              (owner, payload.get('review_artifact'))).fetchone() is not None
+        return True
+
+    def execution_preview_ready(self, task_id, owner):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=? AND owner=?', (task_id, owner)).fetchone()
+            return bool(row and self._execution_preview_ready(db, row, owner))
+
     def pending_proposals(self, owner, project):
+        return self._pending(owner, project, 'awaiting_approval')
+
+    def pending_executions(self, owner, project):
+        return self._pending(owner, project, 'awaiting_execution_approval')
+
+    def _pending(self, owner, project, state):
         with self.connect() as db:
             rows = [self.decode(row) for row in db.execute(
-                "SELECT * FROM tasks WHERE owner=? AND project=? AND state='awaiting_approval' ORDER BY created",
-                (owner, project))]
+                "SELECT * FROM tasks WHERE owner=? AND project=? AND state=? ORDER BY created",
+                (owner, project, state))]
             now = time.time()
             for row in rows:
                 if row.get('expires', 0) <= now:
@@ -163,17 +200,32 @@ class TaskStore:
 
     def claim(self):
         with self.connect() as db:
-            row = db.execute("SELECT * FROM tasks WHERE state='queued' ORDER BY created LIMIT 1").fetchone()
+            row = db.execute("SELECT * FROM tasks WHERE state IN ('queued','execution_queued') ORDER BY created LIMIT 1").fetchone()
             if row is None:
                 return None
-            db.execute("UPDATE tasks SET state='running',updated=? WHERE id=?", (time.time(), row['id']))
+            state = 'executing' if row['state'] == 'execution_queued' else 'running'
+            db.execute("UPDATE tasks SET state=?,updated=? WHERE id=?", (state, time.time(), row['id']))
             task = self.decode(row)
-            task['state'] = 'running'
+            task['state'] = state
             return task
 
     def recover(self):
         with self.connect() as db:
-            db.execute("UPDATE tasks SET state='interrupted',updated=? WHERE state IN ('running','applying','cancel_requested','receiving')", (time.time(),))
+            db.execute("UPDATE tasks SET state='interrupted',updated=? WHERE state IN ('running','applying','cancel_requested','receiving','execution_queued','executing')", (time.time(),))
+
+    def begin_execution_approval(self, task_id, owner, now=None):
+        now = time.time() if now is None else now
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=? AND owner=?', (task_id, owner)).fetchone()
+            if row is None or row['kind'] != 'execute' or row['state'] != 'awaiting_execution_approval':
+                return False
+            if json.loads(row['payload']).get('expires', 0) <= now:
+                db.execute("UPDATE tasks SET state='expired' WHERE id=?", (task_id,))
+                return False
+            if not self._execution_preview_ready(db, row, owner):
+                return False
+            db.execute("UPDATE tasks SET state='execution_queued',updated=? WHERE id=?", (now, task_id))
+            return True
 
     def begin_approval(self, task_id, owner, now=None):
         now = time.time() if now is None else now
@@ -192,7 +244,7 @@ class TaskStore:
             row = db.execute('SELECT state FROM tasks WHERE id=? AND owner=?', (task_id, owner)).fetchone()
             if row is None or row['state'] in TERMINAL or row['state'] == 'applying':
                 return False
-            state = 'cancel_requested' if row['state'] in {'running','cancel_requested'} else ('rejected' if reject else 'cancelled')
+            state = 'cancel_requested' if row['state'] in {'running','executing','cancel_requested'} else ('rejected' if reject else 'cancelled')
             db.execute('UPDATE tasks SET state=?,updated=? WHERE id=?', (state, time.time(), task_id))
             return True
 

@@ -28,6 +28,8 @@ class AppConfig:
     codex_isolated: bool = False
     codex_model: str | None = None
     codex_http_only: bool = False
+    desktop_projects: bool = False
+    codex_home: Path | None = None
 
 
 def resolve_configured_project(config: AppConfig, name: str) -> Path:
@@ -99,4 +101,6 @@ def load_config(path: Path | None = None) -> AppConfig:
         codex_isolated=codex.get('isolated_config') is True,
         codex_model=codex.get('model') if isinstance(codex.get('model'), str) else None,
         codex_http_only=codex.get('http_only') is True,
+        desktop_projects=codex.get('desktop_projects') is True,
+        codex_home=_path(codex['home'], Path.home()/'.codex') if isinstance(codex.get('home'), str) else None,
     )
