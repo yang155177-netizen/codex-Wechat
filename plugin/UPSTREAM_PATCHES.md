@@ -17,6 +17,10 @@ upstream behavior or endorsement.
 - Require every expected interaction text chunk to have been sent before the
   interaction delivery callback succeeds. Partial delivery delegates to the
   original client and does not open a WeChat approval window.
+- Complete asynchronous bridge initialization before publishing HTTP routes and
+  hoist the login/start helpers. An immediate add-bot request previously raced
+  the `startLogin` declaration, rejecting without completing the response. The
+  deterministic `test/boot-readiness.test.mjs` exercises the registration boundary.
 
 ## `lib/commands.js`
 
@@ -79,6 +83,15 @@ upstream test suite remains available for regression checks.
 - Binding an already-live web agent registers the WeChat channel brief on that
   agent's context. A weak set prevents duplicate registration across repeated
   messages while leaving unrelated web chats untouched.
+- An optional `backendCapabilities.settingsManagedByDesktop` service marks
+  shared native sessions. Their settings/status/welcome do not claim local
+  permission, model or reasoning choices are applied. Unsupported setters fail
+  before changing saved preferences. Hosts without this capability retain the
+  existing behavior.
+- In shared mode, validate a cached bridge handle against the host agent registry.
+  If a native thread has closed, reacquire it through normal resume/subscription
+  instead of repeatedly sending to a detached handle. A real bridge/host regression
+  covers the closure and next-message path.
 
 ## Codex management wording
 
@@ -113,3 +126,9 @@ upstream test suite remains available for regression checks.
   client. `isWaiting` reports approval readiness only after delivery.
 - Corresponding upstream approval expectations are updated as an intentional
   local security change; no test is skipped.
+
+## Shared desktop follow notifications
+
+The follow confirmation now describes the selected backend mode. When attached to
+the desktop proxy it includes that desktop's same-chat work and approvals; the
+independent mode retains its existing scope notice.

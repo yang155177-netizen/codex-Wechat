@@ -1,0 +1,62 @@
+# 桌面共享模式（开发分支）
+
+此模式让微信和 Codex 桌面端连接同一个原生后端，继续同一条聊天。当前仍在验收，尚未包含在 0.6.0 发行包中；官方桌面窗口的正式启动验收未完成。
+
+## 与独立模式的区别
+
+| 场景 | 桌面共享模式 |
+| --- | --- |
+| 桌面发起任务 | 微信可跟随选中聊天的结果，收到原生审批和提问 |
+| 微信发起任务 | 使用同一原生聊天和桌面管理的模型、权限 |
+| 审批 | 桌面或微信首先提交的有效答复生效；不会替另一端自动批准 |
+| 子任务 | 由原生来源证明归属后跟随；明确停止会先停止已确认的活动子任务 |
+| 关闭微信组件 | 只断开微信辅助连接，桌面任务继续运行 |
+| 桌面暂时断开 | 页面和机器人保持运行，暂停接收新任务，自动等待重新连接 |
+| 重连 | 重新读取聊天状态，不自动重发写入或其他旧操作 |
+
+普通工作需求直接在微信里描述。切换和跟随可独立发送：`切换到 项目名称`、`继续聊天 聊天名称`、`把后续结果发给我`、`停止任务`。涉及审批时先看完整操作，再独立回复 `允许`、`拒绝` 或 `取消`。
+
+## 启用步骤
+
+先按主 README 安装 Node 宿主并绑定微信，确认独立模式可用。在仓库的 `plugin` 目录打开 PowerShell。启用前等待现有任务结束。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 stop
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\desktop.ps1 prepare
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\desktop.ps1 install-tools
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\desktop.ps1 enable-bridge
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 start
+```
+
+准备操作会在当前用户的私人目录构建启动转发程序。安装工具只登记本组件的 `codex_wechat_desktop` MCP 服务；遇到同名的非本组件配置会拒绝覆盖。启用连接只修改宿主的两个桌面连接配置字段，并保存可恢复记录。
+
+接着正常退出 Codex 桌面端，使用以下入口重新打开：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\desktop.ps1 start
+```
+
+已运行的桌面进程不会因为再次点击启动而获得新设置，因此启动脚本会要求先退出。脚本只为新进程设置启动路径，不改系统环境变量、不替换官方程序、不接管现有进程管道。桌面更新后路径失效时，重新执行 `prepare`；原有微信凭据继续保留。
+
+打开私人页面，确认连接状态后，从微信选择项目和聊天，再说“把后续结果发给我”。首次调用文件回传或提问工具时，可能需要原生工具审批。模型和权限在桌面端调整。
+
+如使用自定义宿主配置，给 `manage.ps1` 和 `desktop.ps1 enable-bridge` 传入同一个 `-ConfigPath`。`prepare -WebRuntimeFile` 必须指向该配置 `stateDir` 下的 `runtime.json`。如使用自定义 Codex 配置目录，给 `install-tools` 传入 `-CodexHome`。
+
+## 恢复独立模式
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 stop
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\desktop.ps1 restore
+```
+
+正常退出桌面后，从原来的官方快捷方式打开；再运行 `manage.ps1 start` 恢复独立机器人。恢复只撤销本组件拥有且未被后来修改的配置。发现用户后续编辑时会保留编辑并明确报错，不会用旧备份覆盖整个配置文件，也不会删除聊天或微信绑定。
+
+## 故障排查
+
+- 页面显示等待桌面连接：确认桌面通过共享入口启动，且已完成登录和组织设置加载。
+- 检测到多个共享端点：组件不会猜测要控制哪一个；关闭多余的测试桌面后等待重连。
+- 断开期间发送需求：本次需求会被拒绝，连接恢复后请重新发送；不要假定它已经排队。
+- 无法登记同名工具或恢复配置：检查脚本提示的私人所有权记录。保留现有编辑，不要直接覆盖整个配置文件。
+- 桌面提示组织设置无法加载：按桌面提示处理网络或登录问题；本组件不会跳过该检查。
+
+私人目录、备份、运行记录和页面地址可能含凭据或个人路径。分享时只分发源码或发行包，不要打包 `%LOCALAPPDATA%\Codex-Wechat-*` 或 `.codex`。

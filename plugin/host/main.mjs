@@ -6,9 +6,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createContext } from './context.mjs'
 import { createWebHost } from './web.mjs'
 import { CodexRpc } from './rpc.mjs'
+import { DesktopConnection } from './desktop-connection.mjs'
 import { CodexCatalog } from './catalog.mjs'
 import { CodexHost } from './codex-host.mjs'
 import { registerMcp } from './mcp.mjs'
+import { registerDesktopMcp } from './desktop-mcp.mjs'
 import { protectStateDirectory } from './private-state.mjs'
 import { apply } from '../vendor/dsh-wechat/lib/index.js'
 import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
@@ -22,6 +24,9 @@ export function resolveConfig(input={}){
   const relative=path.relative(codexHome,stateDir)
   if(relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative)))throw Error('组件数据目录必须放在 Codex 配置目录之外')
   if(!['read-only','workspace-write'].includes(input.defaultPermission??'read-only'))throw Error('默认权限只能为只读或项目写入；完全权限必须在聊天中单独启用')
+  if(input.desktopRuntimePath!==undefined&&(typeof input.desktopRuntimePath!=='string'||!path.isAbsolute(input.desktopRuntimePath)))throw Error('桌面连接配置必须使用完整路径')
+  if(input.desktopRuntimeDir!==undefined&&(typeof input.desktopRuntimeDir!=='string'||!path.isAbsolute(input.desktopRuntimeDir)))throw Error('桌面连接目录必须使用完整路径')
+  if(input.desktopRuntimeDir!==undefined&&input.desktopRuntimePath!==undefined)throw Error('不能同时设置桌面连接目录与固定连接文件')
   const port=input.port??0;if(!Number.isInteger(port)||port<0||port>65535)throw Error('无效端口')
   if(input.wechat?.media?.dir!==undefined&&(typeof input.wechat.media.dir!=='string'||!path.isAbsolute(input.wechat.media.dir)))throw Error('附件目录必须使用完整路径')
   const mediaDir=resolvePaths({...input.wechat,stateDir:path.join(stateDir,'wechat')}).media
@@ -52,12 +57,12 @@ export async function createApplication(input={},dependencies={}){
   if(config.wechat?.media?.dir)protectStateDirectory(config.mediaDir)
   const release=acquireLock(config.stateDir)
   const ctx=createContext(),web=createWebHost(ctx,{port:config.port})
-  let host,unregister,closing
+  let host,unregister,unregisterDesktop,closing
   const runtimeFile=path.join(config.stateDir,'runtime.json')
   const close=()=>closing??=(async()=>{
     try{await host?.close()}finally{
       try{await ctx.dispose()}finally{
-        unregister?.();await web.close()
+        unregister?.();unregisterDesktop?.();await web.close()
         try{if(JSON.parse(readFileSync(runtimeFile,'utf8')).pid===process.pid)unlinkSync(runtimeFile)}catch{}
         release()
       }
@@ -66,7 +71,7 @@ export async function createApplication(input={},dependencies={}){
   try{
     const catalog=dependencies.catalog??new CodexCatalog({codexHome:config.codexHome,stateDir:config.stateDir})
     for(const project of config.projects??[])catalog.registerWorkspace(project.path,project.title)
-    const rpc=dependencies.rpc??new CodexRpc({executable:config.executable,codexHome:config.codexHome,cwd:config.stateDir,model:config.model,httpOnly:config.httpOnly===true})
+    const rpc=dependencies.rpc??(config.desktopRuntimeDir?new DesktopConnection({runtimeDir:config.desktopRuntimeDir}):config.desktopRuntimePath?new DesktopConnection({runtimePath:config.desktopRuntimePath}):new CodexRpc({executable:config.executable,codexHome:config.codexHome,cwd:config.stateDir,model:config.model,httpOnly:config.httpOnly===true}))
     await web.start()
     ctx.get('webServer').register({kind:'prefix',path:'/api/shutdown',handler:async(req,res)=>{
       if(req.method!=='POST'){res.writeHead(405);res.end();return}
@@ -75,12 +80,14 @@ export async function createApplication(input={},dependencies={}){
     }})
     host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,defaultModel:config.model,defaultPermission:config.defaultPermission,web})
     unregister=registerMcp(ctx,host,web)
+    if(host.shared)unregisterDesktop=registerDesktopMcp(ctx,host,web)
     ctx.get('tools').register({name:'wechat_ask_user',description:'Ask the owner a concise question with optional choices; wait for the answer in WeChat or the local page.',
       parameters:{type:'object',properties:{question:{type:'string'},options:{type:'array',items:{type:'string'},maxItems:5}},required:['question'],additionalProperties:false},
       execute:async args=>{
         if(typeof args.question!=='string'||!args.question.trim()||args.question.length>4000||args.options!==undefined&&(!Array.isArray(args.options)||args.options.length>5||args.options.some(x=>typeof x!=='string'||!x.trim()||x.length>200)))throw Error('无效问题')
         const agent=ctx.get('agents').currentInitiator();if(!agent?.active)throw Error('会话不在运行中')
-        const request={agent,signal:agent.active.abort.signal,questions:[{id:'owner',header:'请回答',question:args.question,options:(args.options??[]).map(label=>({label,description:''}))}]}
+        const toolSignal=host.toolSignals.getStore()
+        const request={agent,signal:toolSignal?AbortSignal.any([agent.active.abort.signal,toolSignal]):agent.active.abort.signal,questions:[{id:'owner',header:'请回答',question:args.question,options:(args.options??[]).map(label=>({label,description:''}))}]}
         const result=await ctx.waterfall('user-questions/request',request,()=>web.interaction({...request,kind:'question'}))
         return JSON.stringify(result)
       }})
@@ -118,7 +125,7 @@ async function main(){
   }
   const app=await createApplication(input)
   console.log(`codex-Wechat ${VERSION} 已启动：${app.web.origin}。请用 scripts/open-page.ps1 打开已认证页面。`)
-  if(check){console.log('Codex 连接检查通过；未启动微信接收、未运行模型任务。');await app.close();return}
+  if(check){const ready=app.host.available!==false;console.log(ready?'Codex 连接检查通过；未启动微信接收、未运行模型任务。':'桌面共享连接尚未就绪；请从共享启动入口打开桌面端。');await app.close();if(!ready)process.exitCode=1;return}
   let stopping=false
   const stop=async()=>{if(stopping)return;stopping=true;await app.close();process.exitCode=0}
   process.once('SIGINT',stop);process.once('SIGTERM',stop)

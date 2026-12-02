@@ -222,3 +222,19 @@ test('first welcome uses short Codex instructions and exact approval wording', (
   assert.match(welcome, /当前：项目 \/fake/);
   assert.match(welcomeText({ config: {}, isOwner: false }), /已授权用户/);
 });
+
+test('stop waits for asynchronous native acknowledgement before reporting success',async()=>{
+ let acknowledge;const native=new Promise(resolve=>{acknowledge=resolve})
+ const ctx=createContext({agents:{get:()=>({cancel:()=>native})}})
+ const bridge=new WechatBridge({ctx,config:{},store:{state:{},sessionFor:()=> 'stop-session'},logger:{}})
+ let settled=false;const pending=bridge.stopConversation('chat').then(result=>{settled=true;return result})
+ await new Promise(resolve=>setImmediate(resolve));const early=settled;acknowledge();const result=await pending
+ assert.equal(early,false);assert.deepEqual(result,{stopped:true,dropped:0});await ctx.dispose()
+})
+test('asynchronous native stop failure reaches command error handling without false success',async()=>{
+ let refuse;const native=new Promise((_resolve,reject)=>{refuse=reject});native.catch(()=>{})
+ const ctx=createContext({agents:{get:()=>({cancel:()=>native})}})
+ const bridge=new WechatBridge({ctx,config:{},store:{state:{},sessionFor:()=> 'stop-session'},logger:{}})
+ const pending=bridge.stopConversation('chat');const rejection=assert.rejects(pending,/native stop failed/)
+ refuse(Error('native stop failed'));await rejection;await ctx.dispose()
+})

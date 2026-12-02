@@ -224,7 +224,9 @@ export function createCommands(bridge) {
       const { following, sessionId } = await bridge.setFollow(context.conversationKey, true)
       return [
         `✅ 已开始接收这个会话的后续消息（会话 …${(sessionId ?? '').slice(-8)}）。`,
-        '包括本组件网页在同一聊天中发起的工作；其他桌面客户端的实时状态不在此共享范围。',
+        bridge.ctx?.get?.('backendCapabilities')?.settingsManagedByDesktop
+          ? '包括已连接桌面端在同一聊天中发起的工作；审批和提问也可在微信回答。'
+          : '包括本组件网页在同一聊天中发起的工作；其他桌面客户端的实时状态不在此共享范围。',
         '只推最终回答与失败信息；说「停止跟随」即可关闭。',
       ].join('\n')
     },

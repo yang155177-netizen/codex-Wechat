@@ -149,3 +149,20 @@ test('an already surfaced interruption failure does not poison unrelated notific
   assert.equal(tree.resolve('child','ct'),null)
   assert.throws(()=>tree.registerRoot('another-root','another-turn','owner'),/close the owned backend/)
 })
+
+test('source-verified proof can resume the same parent child only after the previous root turn retires',async()=>{
+ const tree=new ChildThreads({interrupt:async()=>{}}),owner={}
+ tree.registerRoot('root','first',owner);await tree.observe(spawned('root','first',['child']));await tree.observe(started('child','old-child-turn'))
+ await tree.completeRoot('root','first');tree.registerRoot('root','second',owner)
+ await tree.verifyChild({threadId:'root',turnId:'second',childThreadId:'child'})
+ assert.equal(tree.resolve('child','old-child-turn'),null)
+ await tree.observe(started('child','new-child-turn'));assert.equal(tree.resolve('child','new-child-turn')?.rootTurnId,'second')
+ await tree.observe(started('child','old-child-turn'));assert.equal(tree.resolve('child','old-child-turn'),null)
+})
+test('source-verified reuse cannot transfer live or foreign child ownership',async()=>{
+ const tree=new ChildThreads({interrupt:async()=>{}}),a={},b={}
+ tree.registerRoot('a','at',a);tree.registerRoot('b','bt',b);await tree.observe(spawned('a','at',['child']));await tree.observe(started('child','ct'))
+ await tree.verifyChild({threadId:'b',turnId:'bt',childThreadId:'child'});assert.equal(tree.resolve('child','ct')?.owner,a)
+ await tree.completeRoot('a','at');await tree.verifyChild({threadId:'b',turnId:'bt',childThreadId:'child'});await tree.observe(started('child','ct2'));assert.equal(tree.resolve('child','ct2'),null)
+ tree.registerRoot('a','at2',b);await tree.verifyChild({threadId:'a',turnId:'at2',childThreadId:'child'});assert.equal(tree.resolve('child','ct2'),null)
+})

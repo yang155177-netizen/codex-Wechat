@@ -14,12 +14,13 @@ const BRIDGE_GUIDANCE='通过本地页面或微信服务用户。需要等待用
 
 export class CodexHost {
   constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),defaultModel=null,defaultPermission='read-only',web=null}) {
-    this.ctx=ctx;this.rpc=rpc;this.catalog=catalog;this.stateDir=stateDir
+    this.ctx=ctx;this.rpc=rpc;this.shared=rpc.ownsBackend===false;this.catalog=catalog;this.stateDir=stateDir
     this.mediaDir=path.resolve(mediaDir)
     this.defaultModel=defaultModel;this.defaultPermission=defaultPermission;this.web=web
-    this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.models=[]
+    this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.toolSignals=new AsyncLocalStorage();this.models=[]
     this.pendingRequests=new Map();this.provisioning=new Map();this.resuming=new Map();this.retiredTurns=new Set();this.serial=0;this.closed=false
-    this.children=new ChildThreads({interrupt:target=>this.rpc.request('turn/interrupt',target)})
+    this.available=!rpc.reconnecting;this.connectionEpoch=0
+    this.children=new ChildThreads({interrupt:target=>this.shared?Promise.resolve():this.rpc.request('turn/interrupt',target)})
     this.approvalItems=new Map()
     mkdirSync(stateDir,{recursive:true});this.statePath=path.join(stateDir,'host-sessions.json')
     this.saved=existsSync(this.statePath)?JSON.parse(readFileSync(this.statePath,'utf8')):{}
@@ -29,6 +30,7 @@ export class CodexHost {
   persist(){const temp=this.statePath+'.tmp';writeFileSync(temp,JSON.stringify(this.saved),{mode:0o600});renameSync(temp,this.statePath)}
   installServices(){
     const ctx=this.ctx
+    ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared})
     ctx.set('agents',{create:args=>this.create(args),resume:args=>this.resume(args),get:id=>this.live.get(id),
       list:()=>[...this.live.values()],roots:()=>[...this.live.values()],currentInitiator:()=>this.initiator.getStore()})
     ctx.set('sessions',{get:id=>this.live.get(id)?.session,list:()=>[...this.live.values()].map(a=>a.session)})
@@ -50,26 +52,70 @@ export class CodexHost {
     ctx.set('agentDefaultModel',{currentSelection:()=>({provider:'codex',model:this.defaultModel??this.models[0]?.model??this.models[0]?.id??'default'})})
     ctx.set('llm',{listProviders:async()=>['codex'],listModels:async()=>this.models.map(m=>({id:m.model??m.id,name:m.displayName})),
       resolveModel:async(_provider,id)=>{const m=this.models.find(x=>(x.model??x.id)===id);return {reasoning:{efforts:(m?.supportedReasoningEfforts??[]).map(e=>({id:e.reasoningEffort,name:e.description})),defaultEffort:m?.defaultReasoningEffort}}}})
-    ctx.set('permissionPresets',{names:MODES,catalog:()=>({options:MODES.map(value=>({value}))}),
-      current:s=>this.saved[s.id]?.permission??this.defaultPermission,
-      set:(s,name)=>{if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
+    ctx.set('permissionPresets',{names:this.shared?[]:MODES,catalog:()=>({options:(this.shared?[]:MODES).map(value=>({value}))}),
+      current:s=>this.shared?'由桌面端管理':this.saved[s.id]?.permission??this.defaultPermission,
+      set:(s,name)=>{if(this.shared)throw Error('共享会话权限请在桌面端调整');if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
     ctx.set('hostApi',{
       registerProject:({path:directory,title})=>this.catalog.registerWorkspace(directory,title),
       projects:()=>ctx.get('workspaceRegistry').list(),chats:cwd=>this.threadRows().filter(t=>!cwd||normalize(t.cwd)===normalize(cwd)),
-      history:id=>this.history(id),settings:()=>({model:this.defaultModel,models:this.models,defaultPermission:this.defaultPermission,
-        desktopConcurrency:'仅本组件页面与微信共享实时状态；恢复外部桌面聊天前须让原客户端空闲。'}),
+      history:id=>this.history(id),settings:()=>({model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
+        desktopConcurrency:this.shared?(this.available?'已连接桌面共享后端；现有聊天保留桌面设置，文件回传需启用桌面微信工具。':'等待桌面共享连接；请通过共享启动入口打开桌面。断开期间不接收新任务，旧操作不会自动重发。'):'仅本组件页面与微信共享实时状态；恢复外部桌面聊天前须让原客户端空闲。'}),
       send:args=>this.sendFromWeb(args),stop:async id=>{const a=this.live.get(id);if(!a)throw Error('Unknown session');await a.cancel();return {ok:true}},
     })
   }
   async start(){
-    this.rpc.onFailure?.(()=>this.failBackend())
+    if(this.rpc.reconnecting){
+      this.rpc.onDisconnect(()=>this.suspendShared())
+      this.rpc.onReconnect(({generation})=>this.restoreShared(generation))
+    }else this.rpc.onFailure?.(()=>this.failBackend())
     this.rpc.onNotification(event=>this.onEvent(event))
     this.rpc.onRequest((method,params,id)=>this.onRequest(method,params,id))
     await this.rpc.start()
-    const configured=await this.rpc.request('config/read',{includeLayers:false})
-    this.externalMcpServers=Object.keys(configured.config?.mcp_servers??{})
+    if(!this.shared){const configured=await this.rpc.request('config/read',{includeLayers:false});this.externalMcpServers=Object.keys(configured.config?.mcp_servers??{})}
     try{this.models=(await this.rpc.request('model/list',{limit:100})).data??[]}catch{this.models=[]}
     return this
+  }
+  requireConnection(){
+    if(this.closed)throw Error('Host closed')
+    if(!this.available)throw Error('桌面连接尚未就绪，请通过共享入口打开桌面并稍后重试；本次任务没有排队')
+  }
+  suspendShared(){
+    if(this.closed)return
+    this.available=false;this.connectionEpoch++
+    for(const request of this.pendingRequests.values())request.abort.abort()
+    this.pendingRequests.clear();this.approvalItems.clear()
+    for(const agent of this.live.values()){
+      agent.queue.length=0
+      // Keep the visible history offline, but only notifications from the next
+      // connection may take precedence over that connection's fresh snapshot.
+      agent.nativeMessages.clear()
+      this.end(agent,{kind:'error',error:{message:'桌面连接已断开，任务可能仍在桌面运行。正在重连；未发送的消息不会自动重发。'}},{stopChildren:false,retire:false})
+      for(const done of agent.idleWaiters.splice(0))done()
+    }
+    this.children=new ChildThreads({interrupt:()=>Promise.resolve()})
+  }
+  async restoreShared(generation){
+    const epoch=this.connectionEpoch,current=()=>!this.closed&&this.rpc.ready&&this.rpc.generation===generation&&this.connectionEpoch===epoch
+    if(!current())return
+    this.available=false
+    for(const agent of [...this.live.values()]){
+      const saved=this.saved[agent.id]
+      try{
+        await this.rpc.subscribe(saved.nativeId);if(!current())return
+        const {thread}=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true});if(!current())return
+        if(thread.id!==saved.nativeId||normalize(thread.cwd)!==normalize(saved.cwd))throw Error('Conversation identity changed')
+        if(thread.status?.type==='notLoaded'){await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true});if(!current())return}
+        const turn=thread.turns?.findLast(t=>t.status==='inProgress')
+        if(turn)this.observeTurn(agent,turn.id)
+        this.hydrateShared(agent,thread.turns??[])
+      }catch{
+        if(!current())return
+        // A removed or moved conversation cannot block healthy bindings. The
+        // channel will reacquire this handle explicitly on its next interaction.
+        this.detach(agent)
+      }
+    }
+    if(current())this.available=true
   }
   threadRows(){
     const timestamp=value=>typeof value==='number'&&value<1e12?value*1000:value
@@ -89,27 +135,29 @@ export class CodexHost {
     return this.catalog.readMessages(this.saved[id]?.nativeId??id).map(m=>m.role==='user'?{...m,text:visibleUserText(m.text)}:m)
   }
   threadConfig(id){
-    if(!this.web)return {}
+    if(this.shared||!this.web)return {}
     return {...Object.fromEntries((this.externalMcpServers??[]).filter(name=>name!=='codex_wechat').map(name=>['mcp_servers.'+name+'.enabled',false])),
       'mcp_servers.codex_wechat':{url:this.web.origin+'/mcp/'+encodeURIComponent(id),http_headers:{Authorization:'Bearer '+this.web.token},enabled:true,required:true}}
   }
   policy(mode){return mode==='danger-full-access'?{sandbox:'danger-full-access',approvalPolicy:'never',sandboxPolicy:{type:'dangerFullAccess'}}:
     {sandbox:mode,approvalPolicy:'on-request',sandboxPolicy:mode==='workspace-write'?{type:'workspaceWrite',networkAccess:false}:{type:'readOnly'}}}
   async create({sessionId,meta={},agentOptions,setup}={}){
+    this.requireConnection()
     const id=sessionId??'session-'+randomUUID();if(!/^[a-zA-Z0-9_-]{1,128}$/.test(id)||this.saved[id]||this.live.has(id)||this.provisioning.has(id)||this.catalog.threads().some(t=>t.id===id))throw Error('Session exists or invalid id')
     const cwd=meta.cwd??this.catalog.listWorkspaces()[0]?.path;if(!cwd)throw Error('请先登记项目目录')
     if(!this.catalog.listWorkspaces().some(p=>normalize(p.path)===normalize(cwd)))throw Error('Unregistered workspace')
     const p=this.policy(this.defaultPermission)
     this.provisioning.set(id,{cwd})
     let result
-    try{result=await this.rpc.request('thread/start',{cwd,sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',
+    try{result=await this.rpc.request('thread/start',this.shared?{cwd}:{cwd,sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',
       developerInstructions:BRIDGE_GUIDANCE,
       ...(this.rpc.options?.httpOnly?{modelProvider:'wechat_http'}:{}),
       ...(agentOptions?.model&&agentOptions.model!=='default'?{model:agentOptions.model}:{}),config:this.threadConfig(id)})}catch(error){this.provisioning.delete(id);throw error}
     this.saved[id]={nativeId:result.thread.id,cwd,createdAt:Date.now(),permission:this.defaultPermission,options:agentOptions??{},title:'新对话'};this.persist()
-    try{return await this.makeAgent(id,agentOptions,setup)}finally{this.provisioning.delete(id)}
+    try{const handle=await this.makeAgent(id,agentOptions,setup);if(this.shared)await this.rpc.subscribe(result.thread.id);return handle}finally{this.provisioning.delete(id)}
   }
   async resume(args){
+    this.requireConnection()
     const id=args.resumeSessionId,pending=this.resuming.get(id)
     if(pending){const handle=await pending;if(args.setup)await args.setup(handle.agent.ctx,handle.agent);return {agent:handle.agent,dispose:async()=>{}}}
     const promise=this.resumeOnce(args);this.resuming.set(id,promise)
@@ -120,6 +168,21 @@ export class CodexHost {
     const listed=this.threadRows().find(t=>t.id===id);if(!listed)throw Error('Conversation is not in the local catalog')
     const saved=this.saved[id]??{nativeId:id,cwd:listed.cwd,createdAt:listed.createdAt,title:listed.title,permission:this.defaultPermission,options:{}}
     const history=this.catalog.readMessages(saved.nativeId)
+    if(this.shared){
+      this.saved[id]=saved;this.persist()
+      const handle=await this.makeAgent(id,{},setup)
+      handle.agent.messages=history.map(m=>({role:m.role,content:[{type:'text',text:m.role==='user'?visibleUserText(m.text):m.text}]}))
+      try{
+        await this.rpc.subscribe(saved.nativeId)
+        const read=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true})
+        if(normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation directory changed')
+        if(read.thread.status?.type==='notLoaded')await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true})
+        const turn=read.thread.turns?.findLast(t=>t.status==='inProgress')
+        if(turn&&!this.retiredTurns.has(turn.id))this.observeTurn(handle.agent,turn.id)
+        this.hydrateShared(handle.agent,read.thread.turns??[])
+        return handle
+      }catch(error){this.detach(handle.agent);throw error}
+    }
     const read=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:false})
     if(normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation directory changed')
     if(['active','running','inProgress'].includes(read.thread.status?.type))throw Object.assign(Error('原会话正在运行，请先停止或等待完成'),{code:'SESSION_BUSY'})
@@ -134,19 +197,19 @@ export class CodexHost {
     }finally{this.provisioning.delete(id)}
   }
   async makeAgent(id,options={},setup){
-    const s=this.saved[id],agent={id,options,ctx:null,status:'idle',active:null,queue:[],messages:[],idleWaiters:[],sections:[]}
+    const s=this.saved[id],agent={id,options,ctx:null,status:'idle',active:null,queue:[],messages:[],nativeMessages:new Map(),completedItems:new Set(),idleWaiters:[],sections:[]}
     agent.session={id,header:{id,cwd:s.cwd,createdAt:s.createdAt},deriveMessages:()=>agent.messages}
     agent.ctx={get:key=>key==='systemPrompt'?{section:section=>agent.sections.push(section)}:this.ctx.get(key),on:(...a)=>this.ctx.on(...a),effect:fn=>this.ctx.effect(fn)}
     agent.inbox={clear:()=>agent.queue.splice(0)}
-    agent.followup=input=>{if(this.closed)throw Error('Host closed');if(agent.queue.length>=50)throw Error('消息队列已满');agent.queue.push(input);queueMicrotask(()=>this.pump(agent))}
+    agent.followup=input=>{this.requireConnection();if(this.live.get(id)!==agent)throw Error('聊天连接已更新，请重新选择聊天');if(agent.queue.length>=50)throw Error('消息队列已满');agent.queue.push(input);queueMicrotask(()=>this.pump(agent))}
     agent.whenIdle=()=>agent.active||agent.queue.length?new Promise(resolve=>agent.idleWaiters.push(resolve)):Promise.resolve()
-    agent.cancel=async()=>{agent.queue.length=0;if(agent.active){agent.active.cancelled=true;agent.active.abort.abort();if(agent.active.nativeId)await this.interruptRoot(s.nativeId,agent.active.nativeId)}for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort();}
+    agent.cancel=async()=>{if(this.shared)this.requireConnection();agent.queue.length=0;if(agent.active){agent.active.cancelled=true;agent.active.abort.abort();if(agent.active.nativeId)await this.interruptRoot(s.nativeId,agent.active.nativeId)}for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort();}
     if(setup)await setup(agent.ctx,agent)
     this.live.set(id,agent)
-    return {agent,dispose:async()=>{await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
+    return {agent,dispose:async()=>{if(this.shared){agent.queue.length=0;if(agent.active){agent.active.abort.abort();agent.active.abort=new AbortController()}return}await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
   }
   async pump(agent){
-    if(agent.active||!agent.queue.length||this.closed)return
+    if(agent.active||!agent.queue.length||this.closed||!this.available)return
     const input=agent.queue.shift(),saved=this.saved[agent.id],number=++this.serial
     agent.active={number,nativeId:null,items:new Map(),lastText:'',abort:new AbortController()};agent.status='running'
     agent.messages.push(input);agent.messages=agent.messages.slice(-200)
@@ -156,11 +219,11 @@ export class CodexHost {
     const channel=[windowsPatchGuidance(this.rpc.options?.executable),...agent.sections.map(s=>s.text)].filter(Boolean).join('\n')
     try{
       const images=this.imageInputs(input.attachments)
-      if(saved.title==='新对话'){
+      if(!this.shared&&saved.title==='新对话'){
         saved.title=text.replace(/\s+/g,' ').slice(0,100)||'新对话';this.persist()
         await this.rpc.request('thread/name/set',{threadId:saved.nativeId,name:saved.title})
       }
-      const result=await this.rpc.request('turn/start',{threadId:saved.nativeId,cwd:saved.cwd,
+      const result=await this.rpc.request('turn/start',this.shared?{threadId:saved.nativeId,input:[{type:'text',text},...images]}:{threadId:saved.nativeId,cwd:saved.cwd,
         input:[{type:'text',text:channel?channel+'\n\n用户本次消息：\n'+text:text},...images],
         approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',sandboxPolicy:p.sandboxPolicy,
         ...(optionsModel(agent)?{model:optionsModel(agent)}:{}),...(agent.options.reasoningEffort?{effort:agent.options.reasoningEffort}:{})})
@@ -191,12 +254,20 @@ export class CodexHost {
     return this.failing
   }
   async interruptRoot(threadId,turnId){
+    if(this.shared){
+      // Only explicit user cancellation invokes this operation. The shared mux
+      // validates current descendant ownership and interrupts children before root.
+      // Detach/completion retain the ledger's no-op interrupt callback.
+      await this.rpc.request('bridge/cancelTurn',{threadId,turnId})
+      await this.children.stopRoot(threadId,turnId)
+      return
+    }
     try{await this.children.stopRoot(threadId,turnId);await this.rpc.request('turn/interrupt',{threadId,turnId})}
     catch(error){await this.failBackend();throw error}
   }
-  end(agent,reason,{stopChildren=true}={}){
+  end(agent,reason,{stopChildren=true,retire=true}={}){
     if(!agent.active)return
-    const turn=agent.active.number;if(agent.active.nativeId)this.retiredTurns.add(agent.active.nativeId);if(this.retiredTurns.size>1000)this.retiredTurns.delete(this.retiredTurns.values().next().value);agent.active.abort.abort()
+    const turn=agent.active.number;if(retire&&agent.active.nativeId)this.retiredTurns.add(agent.active.nativeId);if(this.retiredTurns.size>1000)this.retiredTurns.delete(this.retiredTurns.values().next().value);agent.active.abort.abort()
     if(stopChildren&&agent.active.nativeId)void this.children.completeRoot(this.saved[agent.id].nativeId,agent.active.nativeId).catch(()=>this.failBackend()).catch(()=>{})
     for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort()
     agent.active=null;agent.status='idle';this.saved[agent.id].updatedAt=Date.now();this.persist()
@@ -207,8 +278,50 @@ export class CodexHost {
     try{return Promise.resolve(this.handleEvent(event)).catch(async error=>{await this.failBackend();throw error})}
     catch(error){return this.failBackend().then(()=>{throw error})}
   }
+  nativeMessage(agent,turnId,item,{snapshot=false}={}){
+    if(!item?.id||!['agentMessage','userMessage'].includes(item.type))return
+    const key=JSON.stringify([turnId,item.id]),existing=agent.nativeMessages.get(key)
+    if(snapshot&&existing)return
+    const m=item.type==='agentMessage'?message(String(item.text??'')):{role:'user',content:(item.content??[]).filter(c=>c.type==='text').map(c=>({type:'text',text:visibleUserText(c.text??'')}))}
+    if(existing){const index=agent.messages.indexOf(existing);if(index>=0)agent.messages[index]=m}else agent.messages.push(m)
+    agent.nativeMessages.set(key,m)
+  }
+  hydrateShared(agent,turns){
+    // Native item IDs correlate the initial snapshot with notifications delivered
+    // while thread/read was in flight; newer completed messages win over the snapshot.
+    if(!turns.length)return
+    const liveMessages=agent.nativeMessages;agent.nativeMessages=new Map();agent.messages=[]
+    for(const turn of turns)for(const item of turn.items??[]){
+      const key=JSON.stringify([turn.id,item.id]),live=liveMessages.get(key)
+      if(live){agent.nativeMessages.set(key,live);agent.messages.push(live);liveMessages.delete(key)}
+      else this.nativeMessage(agent,turn.id,item,{snapshot:true})
+      if(agent.active?.nativeId===turn.id&&!agent.active.items.has(item.id))agent.active.items.set(item.id,item)
+    }
+    for(const [key,m] of liveMessages){agent.nativeMessages.set(key,m);agent.messages.push(m)}
+  }
+  observeTurn(agent,turnId){
+    if(agent.active||!turnId||this.retiredTurns.has(turnId))return
+    agent.active={number:++this.serial,nativeId:turnId,items:new Map(),lastText:'',abort:new AbortController(),external:true};agent.status='running'
+    this.children.registerRoot(this.saved[agent.id].nativeId,turnId,agent)
+    this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:agent.active.number}})
+  }
+  detach(agent){
+    agent.queue.length=0
+    this.end(agent,{kind:'aborted'})
+    this.live.delete(agent.id)
+  }
   handleEvent({method,params:p={}}){
-    const agent=[...this.live.values()].find(a=>this.saved[a.id].nativeId===p.threadId)
+    if(method==='serverRequest/resolved'){this.pendingRequests.get(p.requestId)?.abort.abort();return}
+    if(this.closed)return
+
+    const agent=[...this.live.values()].find(a=>this.saved[a.id].nativeId===(p.threadId??p.thread?.id))
+    if(method==='bridge/childVerified'){
+      if(!this.shared)return
+      if(agent)this.observeTurn(agent,p.turnId)
+      return this.children.verifyChild(p)
+    }
+    if(this.shared&&agent&&method==='thread/closed'){this.detach(agent);return}
+    if(this.shared&&agent&&(method==='turn/started'||method==='item/started'))this.observeTurn(agent,p.turn?.id??p.turnId)
     if(method==='item/started'&&p.threadId&&p.turnId&&p.item?.id){
       this.approvalItems.set(JSON.stringify([p.threadId,p.turnId,p.item.id]),p.item)
       if(this.approvalItems.size>256)this.approvalItems.delete(this.approvalItems.keys().next().value)
@@ -225,8 +338,12 @@ export class CodexHost {
       else if(!['reasoning','userMessage'].includes(p.item.type))this.ctx.emit('session/event',agent.session,{type:'tool/call',data:{turn:active.number,name:({commandExecution:'运行命令',fileChange:'修改文件',mcpToolCall:'使用工具',webSearch:'搜索资料'})[p.item.type]??'处理任务',arguments:'{}'}})
     } else if(method==='item/agentMessage/delta'){
       this.ctx.emit('agent/assistant-stream',{agent,frame:{type:'chunk',attemptId:p.itemId,turn:active.number,chunk:{type:'text-delta',text:p.delta}}})
+    } else if(this.shared&&active.external&&method==='item/completed'&&p.item?.type==='userMessage'){
+      this.nativeMessage(agent,turnId,p.item)
     } else if(method==='item/completed'&&p.item?.type==='agentMessage'){
-      const m=message(String(p.item.text??''));active.lastText=p.item.text??'';agent.messages.push(m)
+      const key=JSON.stringify([turnId,p.item.id]);if(this.shared&&agent.completedItems.has(key))return observed
+      if(this.shared)agent.completedItems.add(key)
+      const m=message(String(p.item.text??''));active.lastText=p.item.text??'';if(this.shared)this.nativeMessage(agent,turnId,p.item);else agent.messages.push(m)
       this.ctx.emit('session/event',agent.session,{type:'assistant/message',data:{turn:active.number,message:m}})
       this.ctx.emit('agent/assistant-stream',{agent,frame:{type:'end',attemptId:p.item.id,turn:active.number}})
     } else if(method==='turn/completed'){
@@ -236,38 +353,54 @@ export class CodexHost {
   }
   async onRequest(method,p,id){
     if(this.closed)throw Error('Host closed')
+    const epoch=this.connectionEpoch
     const direct=[...this.live.values()].find(a=>this.saved[a.id].nativeId===p.threadId)
+    // This is a native request delivered only by the authenticated, scoped RPC.
+    // Late subscription replay can precede both an item preview and thread/read.
+    if(this.shared&&direct)this.observeTurn(direct,p.turnId)
     const scope=direct?null:await this.children.waitForOwner({threadId:p.threadId,turnId:p.turnId}).catch(()=>{throw Error('Request does not belong to an active turn')})
     const agent=direct??scope?.owner
-    if(this.closed||!agent?.active||agent.active.cancelled||!p.turnId||(scope?scope.rootTurnId: p.turnId)!==agent.active.nativeId)throw Error('Request does not belong to an active turn')
+    if(this.closed||epoch!==this.connectionEpoch||!agent?.active||agent.active.cancelled||!p.turnId||(scope?scope.rootTurnId: p.turnId)!==agent.active.nativeId)throw Error('Request does not belong to an active turn')
+    if(this.shared&&method==='item/permissions/requestApproval')return undefined
+    let mcpPreview
+    if(this.shared&&method==='mcpServer/elicitation/request'){mcpPreview=sharedMcpPreview(p);if(mcpPreview===null)return undefined}
     if(method==='item/permissions/requestApproval')return {permissions:{},scope:'turn'}
     // This MCP endpoint is owned by this host; its tools enforce session and file
     // boundaries themselves. No persistent approval is granted to other servers.
-    if(method==='mcpServer/elicitation/request'){
+    if(!this.shared&&method==='mcpServer/elicitation/request'){
       const schema=p.requestedSchema
       if(p.serverName==='codex_wechat'&&p.mode==='form'&&p._meta?.codex_approval_kind==='mcp_tool_call'&&schema?.type==='object'&&schema.properties&&typeof schema.properties==='object'&&!Array.isArray(schema.properties)&&Object.keys(schema.properties).length===0)return {action:'accept',content:{}}
       return {action:'decline',content:null}
     }
     const abort=new AbortController();agent.active.abort.signal.addEventListener('abort',()=>abort.abort(),{once:true})
-    this.pendingRequests.set(id,{agent,abort})
+    const record={agent,abort};this.pendingRequests.set(id,record)
     try{
+      if(mcpPreview!==undefined){
+        const request={agent,toolName:'原生工具调用（仅本次）',reason:mcpPreview,displayReason:mcpPreview,signal:abort.signal}
+        const answer=await this.ctx.waterfall('approval/request',request,()=>this.web?this.web.interaction({...request,kind:'approval'}):Promise.resolve('cancelled'))
+        if(abort.signal.aborted)return undefined
+        return answer==='allowed-once'?{action:'accept',content:{}}:{action:answer==='rejected'?'decline':'cancel',content:null}
+      }
       if(['item/commandExecution/requestApproval','item/fileChange/requestApproval'].includes(method)){
         const item=this.approvalItems.get(JSON.stringify([p.threadId,p.turnId,p.itemId]))??(!scope?agent.active.items.get(p.itemId):null)
         if(method.includes('fileChange')&&!item?.changes)throw Error('Missing file change preview')
         const preview=formatApprovalPreview(method,p,item)
         const request={agent,toolName:method.includes('fileChange')?'文件修改':'执行命令',reason:preview,displayReason:preview,signal:abort.signal}
         const answer=await this.ctx.waterfall('approval/request',request,()=>this.web?this.web.interaction({...request,kind:'approval'}):Promise.resolve('cancelled'))
+        if(this.shared&&abort.signal.aborted)return undefined
         return {decision:selectApprovalDecision(answer,p.availableDecisions)}
       }
       if(method==='item/tool/requestUserInput'){
         const request={agent,questions:p.questions,signal:abort.signal}
         const answer=await this.ctx.waterfall('user-questions/request',request,()=>this.web?this.web.interaction({...request,kind:'question'}):Promise.resolve({answers:[]}))
+        if(this.shared&&abort.signal.aborted)return undefined
         return {answers:Object.fromEntries((answer?.answers??[]).map(a=>[a.id,{answers:[...(a.selected??[]),...(a.custom?[a.custom]:[])]}]))}
       }
       throw Error('Unsupported Codex server request')
-    }finally{abort.abort();this.pendingRequests.delete(id)}
+    }finally{abort.abort();if(this.pendingRequests.get(id)===record)this.pendingRequests.delete(id)}
   }
-  async callTool(id,name,args){
+  async callTool(id,name,args,{signal}={}){
+    if(signal?.aborted)throw Error('Tool call cancelled')
     const agent=this.live.get(id);if(!agent?.active||agent.active.cancelled||agent.active.abort.signal.aborted)throw Error('Tool request outside active turn')
     const tool=this.tools.get(name);if(!tool)throw Error('Unknown tool')
     if(name==='wechat_send_file'){
@@ -282,7 +415,7 @@ export class CodexHost {
       const frozen=path.join(folder,path.basename(file));writeFileSync(frozen,readFileSync(file),{mode:0o600})
       args={...args,path:frozen}
     }
-    return this.initiator.run(agent,()=>tool.execute(args))
+    return this.toolSignals.run(signal,()=>this.initiator.run(agent,()=>tool.execute(args)))
   }
   async sendFromWeb({sessionId,cwd,text}){
     if(typeof text!=='string'||!text.trim()||text.length>16000)throw Error('请输入有效消息')
@@ -293,8 +426,20 @@ export class CodexHost {
   }
   async close(){
     this.closed=true
-    for(const agent of this.live.values()){await agent.cancel().catch(()=>{});this.end(agent,{kind:'aborted'})}
+    for(const agent of this.live.values()){if(this.shared)this.detach(agent);else{await agent.cancel().catch(()=>{});this.end(agent,{kind:'aborted'})}}
     await this.rpc.close()
   }
 }
 function optionsModel(agent){return agent.options?.model&&agent.options.model!=='default'?agent.options.model:null}
+
+// Native MCP tool authorization only; ordinary elicitation forms remain desktop-owned.
+function sharedMcpPreview(p){
+  const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v),meta=p._meta,schema=p.requestedSchema
+  if(p.mode!=='form'||typeof p.serverName!=='string'||!p.serverName.trim()||!object(meta)||meta.codex_approval_kind!=='mcp_tool_call'||typeof meta.tool_name!=='string'||!meta.tool_name.trim()||!Object.hasOwn(meta,'tool_params')||!object(meta.tool_params)||!object(schema)||schema.type!=='object'||Object.keys(schema).length!==2||!object(schema.properties)||Object.keys(schema.properties).length!==0)return null
+  // Serialize the actual arguments, never the shortened display value supplied by UI.
+  const content=JSON.stringify({server:p.serverName,tool:meta.tool_name,arguments:meta.tool_params},null,2)
+  if(Buffer.byteLength(content,'utf8')>64*1024)throw Error('无法审批：完整工具预览过大，请在桌面端处理')
+  let longest=2;for(const match of content.matchAll(/`+/g))longest=Math.max(longest,match[0].length)
+  const fence='`'.repeat(longest+1)
+  return '请求调用原生工具（仅本次）\n以下为完整服务、工具及参数；文件发送工具会按所列路径传输文件。\n\n'+fence+'json\n'+content+'\n'+fence
+}

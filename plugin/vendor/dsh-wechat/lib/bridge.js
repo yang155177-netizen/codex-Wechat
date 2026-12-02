@@ -667,8 +667,8 @@ export class WechatBridge {
           config: this.config,
           current: {
             workspace: await this.#workspaceFor(conversationKey),
-            model: options?.provider && options?.model ? `${options.provider}/${options.model}` : null,
-            reasoning: options?.reasoningEffort ?? null,
+            model: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : options?.provider && options?.model ? `${options.provider}/${options.model}` : null,
+            reasoning: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : options?.reasoningEffort ?? null,
           },
           isOwner: (() => {
             const owner = this.#ownerOf(conversationKey)
@@ -789,7 +789,8 @@ export class WechatBridge {
     const boundSessionId = this.store.sessionFor(conversationKey)
     if (boundSessionId) {
       const handle = this.#handles.get(boundSessionId)
-      if (handle) return { agent: handle.agent, sessionId: boundSessionId, created: false }
+      if (handle && (!service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop || registry.get(boundSessionId) === handle.agent)) return { agent: handle.agent, sessionId: boundSessionId, created: false }
+      if (handle) this.#handles.delete(boundSessionId)
       const live = registry.get(boundSessionId)
       if (live) {
         this.#registerChannelPrompt(live.ctx)
@@ -1729,7 +1730,7 @@ export class WechatBridge {
       userId: userIdOf(conversationKey),
       sessionId,
       workspace: await this.#workspaceFor(conversationKey),
-      model: agent ? describeAgentRoute(agent) : (this.#agentOptions(conversationKey) ? `${this.#agentOptions(conversationKey).provider}/${this.#agentOptions(conversationKey).model}` : null),
+      model: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : agent ? describeAgentRoute(agent) : (this.#agentOptions(conversationKey) ? `${this.#agentOptions(conversationKey).provider}/${this.#agentOptions(conversationKey).model}` : null),
       agentPreset: agent
         ? (this.#safeLookup('agentPresets.composedPreset', () => service(this.ctx, 'agentPresets')?.composedPreset?.(agent.ctx)) ?? this.config.agentPreset ?? null)
         : (this.config.agentPreset ?? null),
@@ -1794,12 +1795,12 @@ export class WechatBridge {
     const keep = queue[0]?.turn !== null && queue[0] !== undefined ? 1 : 0
     const dropped = this.#dropPendings(sessionId, { keep })
     try {
-      agent.cancel({ kind: 'user' })
+      await agent.cancel({ kind: 'user' })
       this.logger.info?.(`stopped ${sessionId}; dropped ${dropped} queued message(s)`)
       return { stopped: true, dropped }
     } catch (error) {
       this.logger.warn?.(`failed to cancel session ${sessionId}: ${error?.message ?? error}`)
-      return { stopped: false, dropped }
+      throw error
     }
   }
 
@@ -1827,6 +1828,7 @@ export class WechatBridge {
 
   /** `/model <provider/model>`: remember a per-conversation model route. */
   async setModel(conversationKey, spec) {
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) throw new Error('共享会话的模型和思考深度请在桌面端调整')
     const [provider, model] = String(spec).split('/')
     if (!provider || !model) throw new Error('模型格式应为 provider/model，例如 deepseek-account/deepseek-flash')
     this.store.state.models = { ...(this.store.state.models ?? {}), [conversationKey]: { provider, model } }
@@ -1836,6 +1838,7 @@ export class WechatBridge {
 
   /** `/reasoning <effort>`: remember a per-conversation reasoning depth. */
   async setReasoning(conversationKey, effort) {
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) throw new Error('共享会话的模型和思考深度请在桌面端调整')
     const value = String(effort ?? '').trim()
     if (value.length === 0) throw new Error('思考深度不能为空')
     this.store.state.reasoning = { ...(this.store.state.reasoning ?? {}), [conversationKey]: value }
@@ -1851,6 +1854,7 @@ export class WechatBridge {
    * @returns {Promise<{ entries: Array<{ label: string, detail?: string }>, note: string|null }>}
    */
   async listModels() {
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return { entries: [], note: '模型由桌面端管理，请在桌面端查看或调整' }
     const llm = service(this.ctx, 'llm')
     if (!llm?.listProviders) return { entries: [], note: '当前 profile 没有模型服务，可直接用 /model provider/model 指定' }
     try {
@@ -1884,6 +1888,7 @@ export class WechatBridge {
    * @returns {Promise<{ entries: Array<{ label: string, detail?: string }>, current: string|null, note: string|null }>}
    */
   async listReasoningEfforts(conversationKey) {
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return { entries: [], current: null, note: '思考深度由桌面端管理，请在桌面端查看或调整' }
     const options = this.#agentOptions(conversationKey)
     const current = options?.reasoningEffort ?? null
     const llm = service(this.ctx, 'llm')
@@ -2458,6 +2463,7 @@ export class WechatBridge {
 
   /** @returns {Promise<string>} the per-conversation settings summary. */
   async describeSettings(conversationKey) {
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return '当前会话设置：\n· 模型、思考深度与权限：由桌面端管理，请在桌面端查看或调整。\n· 新聊天项目目录：' + await this.#workspaceFor(conversationKey)
     const options = this.#agentOptions(conversationKey)
     const workspace = await this.#workspaceFor(conversationKey)
     return [

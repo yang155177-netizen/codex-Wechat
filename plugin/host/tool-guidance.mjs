@@ -7,6 +7,7 @@ export function visibleUserText(text){
   return at<0?text:text.slice(at+marker.length)
 }
 export function visibleChatTitle(nativeTitle,savedTitle){
+  if(typeof nativeTitle==='string'&&!nativeTitle.trim())return savedTitle
   return bridgePrefix(nativeTitle)?(savedTitle&&savedTitle!=='新对话'?savedTitle:'微信聊天'):nativeTitle??savedTitle
 }
 

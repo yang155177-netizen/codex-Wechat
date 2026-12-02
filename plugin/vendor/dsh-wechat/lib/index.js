@@ -144,6 +144,24 @@ export function apply(ctx, rawConfig) {
       logger.info?.(`allowlist owner taken from the bound account: ${config.ownerUserId}`)
     }
 
+    // Initialize the bridge before publishing routes that may start login immediately.
+    const currentInstalledVersion = await installedVersion()
+    if (stopped) return
+    bridge = new WechatBridge({
+      ctx,
+      config,
+      store,
+      client: createClient(store.credentials),
+      interactions,
+      // Lets /status compare the running build with what is installed on disk.
+      installedVersion: currentInstalledVersion ?? null,
+      refreshInstalledVersion: installedVersion,
+      logger: logger.child('bridge'),
+    })
+    // The settings route owns the media ids; the bridge only asks for a URL per file.
+    bridge.mediaLinker = (file) => (cardMediaUrl ? cardMediaUrl(file) : null)
+
+
     // The code lives only in the GUI card (or the terminal in headless profiles): there is
     // no page of our own to serve, so all this object does is hold the current scan state.
     const qrState = config.qrInCard ? new QrState() : null
@@ -409,26 +427,13 @@ export function apply(ctx, rawConfig) {
 
     if (stopped) return
 
-    bridge = new WechatBridge({
-      ctx,
-      config,
-      store,
-      client: createClient(store.credentials),
-      interactions,
-      // Lets /status compare the running build with what is installed on disk.
-      installedVersion: (await installedVersion()) ?? null,
-      refreshInstalledVersion: installedVersion,
-      logger: logger.child('bridge'),
-    })
-    // The settings route owns the media ids; the bridge only asks for a URL per file.
-    bridge.mediaLinker = (file) => (cardMediaUrl ? cardMediaUrl(file) : null)
 
     /**
      * Start one bot's receive loop (idempotent per bot id).
      * @param {string} botId - bot to receive for.
      * @returns {WechatChannel} the channel.
      */
-    const startBot = (botId) => {
+    function startBot(botId) {
       const existing = channels.get(botId)
       if (existing) return existing
       const next = new WechatChannel({
@@ -450,7 +455,7 @@ export function apply(ctx, rawConfig) {
      * Scan a new bot into this instance. Existing bots keep polling throughout.
      * @returns {Promise<object|null>} the stored credential.
      */
-    const startLogin = async () => {
+    async function startLogin() {
       if (loginTask) return loginTask
       loginTask = (async () => {
         // One controller per attempt: a timeout must not poison the next "add" click, and an

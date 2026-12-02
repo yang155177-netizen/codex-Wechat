@@ -110,7 +110,7 @@ test('history cannot read paths outside sessions or symlinked files', t => {
   assert.throws(()=>f.catalog.readMessages('child'));
 });
 
-test('oversized item is refused and output is bounded', t => {
+test('oversized item is refused but accepted long messages retain their complete text', t => {
   const f=fixture(t); f.thread('large'); fs.mkdirSync(path.join(f.codexHome,'sessions'));
   const target=path.join(f.codexHome,'sessions','large.jsonl');
   const item=text=>JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text}]}});
@@ -118,8 +118,24 @@ test('oversized item is refused and output is bounded', t => {
   assert.throws(()=>f.catalog.readMessages('large'));
   fs.writeFileSync(target,item('文'.repeat(20000)));
   const messages=f.catalog.readMessages('large');
-  assert.ok(messages.reduce((n,x)=>n+x.text.length,0)<=16000);
-  assert.ok(Buffer.byteLength(JSON.stringify(messages))<49000);
+  assert.equal(messages.length,1);
+  assert.equal(messages[0].text.length,20000);
+  assert.ok(messages[0].text==='文'.repeat(20000));
+});
+
+test('paginated recap retains complete long answers and the preceding user message', t => {
+  const f=fixture(t); f.thread('long-recap',{mode:'paginated'});
+  const db=new DatabaseSync(path.join(f.codexHome,'thread_history_1.sqlite'));
+  db.exec('CREATE TABLE thread_items(thread_id TEXT,item_type TEXT,item_json TEXT,created_at_ms INTEGER,rollout_ordinal INTEGER)');
+  const text='完整回答😀\n'.repeat(6000)+'THE_END';
+  const rows=[{type:'userMessage',content:[{type:'text',text:'请完整回执'}]},{type:'agentMessage',text,phase:'final_answer'}];
+  rows.forEach((item,i)=>db.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?)').run('long-recap',item.type,JSON.stringify(item),i,i));
+  db.close();
+  const messages=f.catalog.readMessages('long-recap');
+  assert.equal(messages.length,2);
+  assert.deepEqual(messages[0],{role:'user',text:'请完整回执'});
+  assert.equal(messages[1].text.length,text.length);
+  assert.ok(messages[1].text===text);
 });
 
 test('Windows extended paths normalize consistently',()=>{

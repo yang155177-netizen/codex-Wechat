@@ -86,15 +86,33 @@ export class ChildThreads {
     }
     for(const threadId of proof.children) {
       // An already registered root/descendant can never be stolen by another bot.
-      if(this.roots.has(threadId)||this.children.has(threadId)||this.forgottenChildren.has(threadId)||threadId===parent.threadId)continue
+      if(this.roots.has(threadId)||this.forgottenChildren.has(threadId)||threadId===parent.threadId)continue
+      const previous=this.children.get(threadId)
+      if(previous){
+        // Only source-verified reattachment may move a child to a newer turn of
+        // the same parent and owner. Old turn IDs never regain approval authority.
+        if(!proof.sourceVerified||previous.root.active||!parent.root.active||previous.parentThreadId!==parent.threadId||previous.root.threadId!==parent.root.threadId||previous.root.owner!==parent.root.owner||[...previous.interrupts.values()].some(stop=>stop.pending||stop.failed))continue
+      }
       this._reserve()
       const child={threadId,parentThreadId:parent.threadId,root:parent.root,turnId:null,
-        observedTurns:new Set(),retiredTurns:new Set(),interrupts:new Map()}
+        observedTurns:new Set(previous?.observedTurns??[]),retiredTurns:new Set(previous?.observedTurns??[]),interrupts:new Map()}
       this.children.set(threadId,child)
       const pending=this.pendingTurns.get(threadId)
       if(pending){this.pendingTurns.delete(threadId);this._turn(child,pending.turnId,pending.completed)}
     }
     return true
+  }
+
+  // Called only after the shared transport has verified the native child's source.
+  // Ordinary app-server notifications must never invoke this entry point directly.
+  async verifyChild({threadId,turnId,childThreadId}={}) {
+    if(!valid(threadId)||!valid(turnId)||!valid(childThreadId))return
+    const parent=this._parent(threadId,turnId)
+    if(!parent?.root.active||!this.resolve(threadId,turnId))return
+    this._applySpawn({threadId,turnId,children:[childThreadId],sourceVerified:true})
+    this._changed()
+    await this._stopInactive()
+    this._gc()
   }
 
   _turn(child,turnId,completed) {

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 const MAX_ROWS=10000, MAX_PROJECTS=200, MAX_THREADS=200, MAX_MESSAGES=200;
-const MAX_INPUT=8*1024*1024, MAX_ITEM=256*1024, MAX_CHARS=16000, MAX_BYTES=48000;
+const MAX_INPUT=8*1024*1024, MAX_ITEM=256*1024;
 const SOURCES=new Set(['cli','vscode','exec','appServer','desktop']);
 const unavailable=()=>new Error('Codex catalog or selected history is unavailable.');
 
@@ -62,22 +62,6 @@ function visible(item,paginated) {
   const text=item.content.filter(p=>p && types.has(p.type) && typeof p.text==='string').map(p=>p.text).join('\n');
   return text?{role,text}:null;
 }
-function bound(messages) {
-  const result=[]; let chars=MAX_CHARS,bytes=MAX_BYTES;
-  for(const message of messages.slice(-MAX_MESSAGES).reverse()) {
-    let text=message.text;
-    if(text.length>chars || Buffer.byteLength(text)>bytes) {
-      if(result.length) break;
-      text=text.slice(0,chars);
-      while(Buffer.byteLength(text)>bytes || /[\uD800-\uDBFF]$/.test(text)) text=text.slice(0,-1);
-    }
-    if(text) result.push({role:message.role,text});
-    chars-=text.length; bytes-=Buffer.byteLength(text);
-    if(chars<=0 || bytes<=0) break;
-  }
-  return result.reverse();
-}
-
 export class CodexCatalog {
   constructor({codexHome,stateDir}) {
     this.codexHome=absolute(codexHome);
@@ -238,7 +222,9 @@ export class CodexCatalog {
           if(messages.length>MAX_MESSAGES) messages.shift();
         }
       } else throw unavailable();
-      return bound(messages);
+      // Input records and total bytes are bounded above. Preserve complete
+      // visible messages so a recap never silently loses the end of an answer.
+      return messages.slice(-MAX_MESSAGES);
     } catch { throw unavailable(); }
   }
 

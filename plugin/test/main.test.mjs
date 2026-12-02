@@ -7,6 +7,22 @@ import http from 'node:http'
 import { createApplication, resolveConfig, acquireLock } from '../host/main.mjs'
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
+test('desktop connection directory is explicit, absolute, and mutually exclusive with a pinned runtime',()=>{
+  assert.throws(()=>resolveConfig({desktopRuntimeDir:'relative'}),/完整路径/)
+  assert.throws(()=>resolveConfig({desktopRuntimeDir:path.resolve('one'),desktopRuntimePath:path.resolve('two.json')}),/同时/)
+  assert.equal(resolveConfig({desktopRuntimeDir:path.resolve('one')}).desktopRuntimeDir,path.resolve('one'))
+})
+
+test('pinned desktop endpoint also keeps a recoverable page when the desktop is offline',async t=>{
+  const f=fixture(t)
+  const app=await createApplication({...f.config,desktopRuntimePath:path.join(f.base,'offline-runtime.json')},{catalog:f.catalog})
+  t.after(()=>app.close())
+  assert.equal(app.host.rpc.reconnecting,true)
+  assert.equal(app.host.available,false)
+  assert.equal(app.host.closed,false)
+  assert.equal((await call(app,'/api/chats',{headers:{Authorization:'Bearer '+app.web.token}})).status,200)
+  await app.close()
+})
 function fixture(t,{failStart=false}={}) {
   const base=fs.mkdtempSync(path.join(os.tmpdir(),'cw-main-'))
   const stateDir=path.join(base,'state'),codexHome=path.join(base,'codex'),cwd=path.join(base,'project')
@@ -104,6 +120,27 @@ test('host question tool reaches authenticated page and resolves once to caller'
   await assert.rejects(()=>app.host.callTool(agent.id,'wechat_ask_user',{question:'',options:[]}))
 })
 
+test('shared application registers the native-attributed global MCP question tool',async t=>{
+  const f=fixture(t);f.rpc.ownsBackend=false;f.rpc.subscribe=async()=>{}
+  const app=await f.boot(),headers={Authorization:'Bearer '+app.web.token,'Content-Type':'application/json'}
+  const listing=await call(app,'/desktop-mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})})
+  assert.equal(listing.status,200)
+  assert.ok(JSON.parse(listing.text).result.tools.some(tool=>tool.name==='wechat_ask_user'))
+  const {agent}=await app.host.create({sessionId:'shared-fixture',meta:{cwd:f.cwd}})
+  agent.followup({role:'user',content:[{type:'text',text:'ask via shared MCP'}]});await tick()
+  const result=call(app,'/desktop-mcp',{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'wechat_ask_user',arguments:{question:'Shared question?',options:['A','B']},_meta:{threadId:'fixture-native',turnId:'fixture-turn',callId:'shared-question-1'}}})})
+  let pending=[]
+  for(let i=0;i<100&&!pending.length;i++){
+    pending=JSON.parse((await call(app,'/api/pending',{headers})).text)
+    if(!pending.length)await new Promise(resolve=>setTimeout(resolve,10))
+  }
+  assert.equal(pending.length,1);assert.equal(pending[0].sessionId,agent.id)
+  const answer={answers:[{id:'owner',selected:['B']}]}
+  await call(app,'/api/answer',{method:'POST',headers,body:JSON.stringify({id:pending[0].id,answer})})
+  const reply=JSON.parse((await result).text).result
+  assert.equal(reply.isError,false);assert.deepEqual(JSON.parse(reply.content[0].text),answer)
+})
+
 test('concurrent closes await the same full teardown',async t=>{
   const f=fixture(t),app=await f.boot()
   let release
@@ -140,4 +177,19 @@ test('custom media folder is protected and shared by host and WeChat storage',as
   assert.equal(app.host.mediaDir,mediaDir)
   assert.equal(fs.readFileSync(path.join(mediaDir,'.codex-wechat-state'),'utf8'),'codex-wechat-private-v1')
   assert.throws(()=>resolveConfig({...f.config,wechat:{media:{dir:'relative'}}}),/完整路径/)
+})
+
+test('cancelling one question tool removes its page prompt without cancelling the turn',async t=>{
+ const f=fixture(t),app=await f.boot();const {agent}=await app.host.create({sessionId:'cancel-question',meta:{cwd:f.cwd}})
+ agent.followup({role:'user',content:[{type:'text',text:'ask'}]});await tick()
+ const controller=new AbortController();const pending=app.host.callTool(agent.id,'wechat_ask_user',{question:'First?'},{signal:controller.signal})
+ await tick();const headers={Authorization:'Bearer '+app.web.token}
+ assert.equal(JSON.parse((await call(app,'/api/pending',{headers})).text).length,1)
+ controller.abort();const outcome=await Promise.race([pending.catch(error=>error.message),new Promise(resolve=>setTimeout(()=>resolve('not cancelled'),100))]);assert.equal(outcome,'Interaction cancelled');await tick()
+ assert.equal(JSON.parse((await call(app,'/api/pending',{headers})).text).length,0)
+ assert.equal(agent.active.abort.signal.aborted,false);assert.equal(agent.status,'running')
+ const next=app.host.callTool(agent.id,'wechat_ask_user',{question:'Second?'})
+ await tick();const rows=JSON.parse((await call(app,'/api/pending',{headers})).text);assert.equal(rows.length,1)
+ await call(app,'/api/answer',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({id:rows[0].id,answer:{answers:[{id:'owner',selected:[],custom:'ok'}]}})})
+ await next
 })
