@@ -21,6 +21,7 @@ param(
     [string]$CodexHome,
     [string]$PrivateDir = (Join-Path $env:LOCALAPPDATA 'Codex-Wechat-Desktop'),
     [string]$DesktopPath,
+    [string]$UserDataPath,
     [string]$NativeCodexPath,
     [string]$NodePath,
     [string]$ProxyPath,
@@ -269,7 +270,7 @@ if ($Action -eq 'prepare') {
     $state = Join-Path $private 'desktop-state'
     Protect-PluginDirectory $state
     $build = Join-Path $private ('build-' + [DateTime]::UtcNow.ToString('yyyyMMddHHmmss') + '-' + [Guid]::NewGuid().ToString('N'))
-    $shim = & (Join-Path $PSScriptRoot 'build-desktop-shim.ps1') -NativeCodexPath $native -NodePath $nodeExe -ProxyPath $proxy -StateDir $state -OutputDir $build
+    $shim = & (Join-Path $PSScriptRoot 'build-desktop-shim.ps1') -NativeCodexPath $native -NodePath $nodeExe -ProxyPath $proxy -StateDir $state -OutputDir $build -DesktopPath $desktop
     $manifest = [ordered]@{
         version = 1; owner = 'codex-wechat-desktop-v1'; enabled = $true
         desktopPath = $desktop; nativeCodexPath = $native; nodePath = $nodeExe; proxyPath = $proxy
@@ -335,6 +336,17 @@ $start.UseShellExecute = $false
 $start.CreateNoWindow = $true
 $start.WorkingDirectory = Split-Path -Parent $desktop
 $start.EnvironmentVariables['CODEX_CLI_PATH'] = $shim
+$start.EnvironmentVariables.Remove('CODEX_WECHAT_DESKTOP_USER_DATA')
+if (-not $UserDataPath) { $UserDataPath = $env:CODEX_ELECTRON_USER_DATA_PATH }
+if ($UserDataPath) {
+    $profile = FullPath $UserDataPath
+    NoLinks $profile
+    if (-not (Test-Path -LiteralPath $profile -PathType Container)) { throw 'Desktop profile directory must already exist.' }
+    $start.EnvironmentVariables['CODEX_ELECTRON_USER_DATA_PATH'] = $profile
+    # The desktop consumes/removes its own environment key before spawning Codex.
+    $start.EnvironmentVariables['CODEX_WECHAT_DESKTOP_USER_DATA'] = $profile
+    $start.Arguments = '"--user-data-dir=' + $profile.TrimEnd('\') + '"'
+}
 $child = [Diagnostics.Process]::Start($start)
 try {
     $manifest.launch = [pscustomobject]@{ processId = $child.Id; startTimeUtc = $child.StartTime.ToUniversalTime().ToString('o') }

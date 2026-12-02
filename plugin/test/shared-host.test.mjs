@@ -19,6 +19,47 @@ async function setup(t,{status='idle',turns=[],subscribe}={}) {
  t.after(async()=>{await host.close();await rm(dir,{recursive:true,force:true})});await host.start();return {host,ctx,rpc}
 }
 const tick=()=>new Promise(r=>setImmediate(r))
+
+test('shared workspace entry points await desktop registration, never write a private substitute',async t=>{
+ const {host,ctx}=await setup(t);const calls=[];const project={path:'/project',title:'Desktop',nativeProjectId:'project1'};
+ host.catalog.registerWorkspace=()=>{throw Error('Local substitute forbidden')};
+ host.desktopProjects={async registerWorkspace(...args){calls.push(args);return project}};
+ assert.equal(await ctx.get('workspaceRegistry').create('/project','Desktop'),project);
+ assert.equal(await ctx.get('hostApi').registerProject({path:'/project',title:'Desktop'}),project);
+ assert.deepEqual(calls,[['/project','Desktop'],['/project','Desktop']]);
+});
+
+test('shared new chat carries the unique native project identity',async t=>{
+ const {host,rpc}=await setup(t);host.catalog.findNativeProject=()=>({nativeProjectId:'project1'});
+ await host.create({sessionId:'project-chat',meta:{cwd:'/project'}});
+ assert.deepEqual(rpc.calls.find(x=>x.method==='thread/start').params,{cwd:'/project',projectId:'project1'});
+});
+
+test('shared new chat registers a local-only project before starting and refuses ambiguity',async t=>{
+ const {host,rpc}=await setup(t);let registered=false;
+ host.catalog.findNativeProject=()=>registered?{nativeProjectId:'project2'}:null;
+ host.desktopProjects={async registerWorkspace(p){assert.equal(p,'/project');assert.equal(rpc.calls.some(x=>x.method==='thread/start'),false);registered=true}};
+ await host.create({sessionId:'registered-chat',meta:{cwd:'/project'}});
+ assert.equal(rpc.calls.find(x=>x.method==='thread/start').params.projectId,'project2');
+ host.catalog.findNativeProject=()=>{throw Error('Ambiguous project')};
+ const before=rpc.calls.length;await assert.rejects(()=>host.create({sessionId:'ambiguous-chat',meta:{cwd:'/project'}}),/Ambiguous/);
+ assert.equal(rpc.calls.length,before);assert.equal(host.provisioning.has('ambiguous-chat'),false);
+});
+
+test('shared registration failure creates no chat and releases its provisioning slot',async t=>{
+ const {host,rpc}=await setup(t);host.catalog.findNativeProject=()=>null;
+ host.desktopProjects={async registerWorkspace(){throw Error('Desktop consent pending')}};
+ await assert.rejects(()=>host.create({sessionId:'pending-project',meta:{cwd:'/project'}}),/consent pending/);
+ assert.equal(rpc.calls.some(x=>x.method==='thread/start'),false);assert.equal(host.provisioning.has('pending-project'),false);assert.equal(host.saved['pending-project'],undefined);
+});
+
+test('project registration cannot hand a new chat to a reconnected desktop',async t=>{
+ const {host,rpc}=await setup(t);rpc.generation=1;let registered=false;
+ host.catalog.findNativeProject=()=>registered?{nativeProjectId:'project1'}:null;
+ host.desktopProjects={async registerWorkspace(){registered=true;queueMicrotask(()=>{rpc.generation=2;host.connectionEpoch++})}};
+ await assert.rejects(()=>host.create({sessionId:'reconnected-project',meta:{cwd:'/project'}}),/连接/);
+ assert.equal(rpc.calls.some(x=>x.method==='thread/start'),false);assert.equal(host.provisioning.size,0);
+});
 test('explicit shared cancellation delegates proven descendants and preserves connection on failure',async t=>{
  const {host,rpc}=await setup(t);const h=await host.resume({resumeSessionId:'old1'});await rpc.emit('turn/started',{threadId:'old1',turn:{id:'stop-turn'}});
  const request=rpc.request.bind(rpc);rpc.request=async(method,params)=>{if(method==='bridge/cancelTurn')throw Error('Child stop rejected');return request(method,params)};
@@ -29,7 +70,7 @@ test('shared startup and loaded resume preserve desktop configuration',async t=>
  const {host,rpc,ctx}=await setup(t);const h=await host.resume({resumeSessionId:'old1',agentOptions:{model:'override'}})
  assert.equal(rpc.calls.some(c=>c.method==='config/read'||c.method==='thread/resume'),false)
  assert.deepEqual(host.threadConfig('old1'),{})
- assert.throws(()=>ctx.get('permissionPresets').set(h.agent.session,'workspace-write'),/桌面/)
+ assert.equal(rpc.calls.some(c=>c.method==='thread/settings/update'),false)
  h.agent.followup({role:'user',content:[{type:'text',text:'hello'}]});await tick()
  assert.deepEqual(rpc.calls.find(c=>c.method==='turn/start').params,{threadId:'old1',input:[{type:'text',text:'hello'}]})
 })
@@ -87,7 +128,7 @@ test('shared connection failure abandons pending native approval without answeri
 })
 
 test('shared permissions show desktop management instead of a fabricated local mode',async t=>{
- const {host,ctx}=await setup(t);const h=await host.resume({resumeSessionId:'old1'});assert.equal(ctx.get('permissionPresets').current(h.agent.session),'由桌面端管理');assert.deepEqual(ctx.get('permissionPresets').names,[]);assert.equal(ctx.get('hostApi').settings().defaultPermission,'由桌面端管理')
+ const {host,ctx}=await setup(t);const h=await host.resume({resumeSessionId:'old1'});assert.match(ctx.get('permissionPresets').current(h.agent.session),/未知/);assert.deepEqual(ctx.get('permissionPresets').names,['read-only','workspace-write','danger-full-access']);assert.equal(ctx.get('hostApi').settings().defaultPermission,'由桌面端管理')
 })
 test('native thread closure clears local interaction and permits a fresh resume',async t=>{
  const {host,rpc,ctx}=await setup(t);const h=await host.resume({resumeSessionId:'old1'});await rpc.emit('turn/started',{threadId:'old1',turn:{id:'closed-turn'}})
@@ -114,7 +155,7 @@ test('shared model and reasoning changes reject before vendor persists preferenc
  await assert.rejects(()=>WechatBridge.prototype.setModel.call(bridge,'chat','codex/other'),/桌面/)
  await assert.rejects(()=>WechatBridge.prototype.setReasoning.call(bridge,'chat','high'),/桌面/)
  assert.deepEqual(bridge.store.state,{});assert.equal(saves,0)
- assert.deepEqual((await WechatBridge.prototype.listModels.call(bridge)).entries,[])
+ assert.equal((await WechatBridge.prototype.listModels.call(bridge)).entries[0].label,'codex')
  assert.deepEqual((await WechatBridge.prototype.listReasoningEfforts.call(bridge,'chat')).entries,[])
 })
 
@@ -188,3 +229,80 @@ test('shared cancellation rejects while offline without queuing a stop for recon
  assert.equal(rpc.calls.length,before);assert.equal(agent.queue.length,0)
  host.available=true;await tick();assert.equal(rpc.calls.length,before)
 })
+
+test('shared settings service reads observed values, acknowledges mutations and rejects busy/offline',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const service=ctx.get('sharedSettings');assert.ok(service);
+ let settings={model:'native-model',effort:'high',sandboxPolicy:{type:'readOnly'},approvalPolicy:'on-request'};
+ const original=rpc.request.bind(rpc);rpc.request=async(method,params)=>{if(method==='bridge/getSettings')return {threadSettings:settings};if(method==='thread/settings/update'){settings={...settings,...params};await rpc.emit('thread/settings/updated',{threadId:params.threadId,threadSettings:settings});return {}}return original(method,params)};
+ assert.equal((await service.read('old1')).model,'native-model');await service.update('old1',{effort:'low'});assert.equal(service.current('old1').effort,'low');assert.deepEqual(host.saved.old1.options,{});
+ await rpc.emit('turn/started',{threadId:'old1',turn:{id:'busy'}});await assert.rejects(()=>service.update('old1',{effort:'high'}),/回合/);
+ host.available=false;await assert.rejects(()=>service.update('old1',{effort:'high'}),/连接/);
+});
+
+test('vendor shared choices apply bound chat only without saving independent defaults',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const {WechatBridge}=await import('../vendor/dsh-wechat/lib/bridge.js');const calls=[];
+ ctx.set('sharedSettings',{update:async(id,patch)=>calls.push({id,patch}),current:()=>({model:'native',effort:'low'})});
+ const bridge=new WechatBridge({ctx,config:{},store:{state:{},sessionFor:()=> 'old1',saveState:async()=>{throw Error('Must not save')}},logger:{}});
+ assert.equal(await bridge.setModel('chat','codex/native'),'codex/native');assert.equal(await bridge.setReasoning('chat','low'),'low');assert.deepEqual(calls,[{id:'old1',patch:{model:'native'}},{id:'old1',patch:{effort:'low'}}]);
+});
+
+test('native settings notifications synchronize values and close invalidates cached choices',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const shared=ctx.get('sharedSettings');
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{model:'desktop-change',effort:'high'}});assert.equal(shared.current('old1').model,'desktop-change');
+ await rpc.emit('thread/closed',{threadId:'old1'});assert.equal(shared.current('old1'),null);
+});
+
+test('stale settings snapshot cannot overwrite a later native notification',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const shared=ctx.get('sharedSettings');let resolve;
+ const request=rpc.request.bind(rpc);rpc.request=(method,params)=>method==='bridge/getSettings'?new Promise(r=>{resolve=r}):request(method,params);
+ const pending=shared.read('old1');await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{model:'newer'}});resolve({threadSettings:{model:'stale'}});
+ assert.equal((await pending).model,'newer');assert.equal(shared.current('old1').model,'newer');
+});
+
+test('stale settings reads and failures cannot repopulate or clear a new connection cache',async t=>{
+ for(const failure of [false,true]){
+  const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const shared=ctx.get('sharedSettings');let resolve,reject;
+  const request=rpc.request.bind(rpc);rpc.request=(method,params)=>method==='bridge/getSettings'?new Promise((a,b)=>{resolve=a;reject=b}):request(method,params);
+  const pending=host.readSharedSettingsAfterSubscribe('old1');host.suspendShared();host.available=true;
+  await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{model:'reconnected'}});
+  if(failure)reject(Error('old transport failed'));else resolve({threadSettings:{model:'obsolete'}});
+  await pending;assert.equal(shared.current('old1').model,'reconnected');
+ }
+});
+
+test('older concurrent settings read cannot replace the newer snapshot',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const shared=ctx.get('sharedSettings'),resolvers=[];
+ rpc.request=()=>new Promise(resolve=>resolvers.push(resolve));const first=shared.read('old1'),second=shared.read('old1');
+ resolvers[1]({threadSettings:{model:'second'}});await second;resolvers[0]({threadSettings:{model:'first'}});
+ assert.equal((await first).model,'second');assert.equal(shared.current('old1').model,'second');
+});
+
+test('settings update waits past native acknowledgement and stale cache until matching native notification',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const service=ctx.get('sharedSettings');
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{sandboxPolicy:{type:'dangerFullAccess'},approvalPolicy:'never'}});
+ const original=rpc.request.bind(rpc);rpc.request=async(method,params)=>method==='bridge/getSettings'?{threadSettings:service.current('old1')}:original(method,params);
+ let settled=false;const pending=service.update('old1',{sandboxPolicy:{type:'readOnly'},approvalPolicy:'on-request'}).then(value=>{settled=true;return value});await tick();assert.equal(settled,false);
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{sandboxPolicy:{type:'readOnly',networkAccess:false},approvalPolicy:'on-request'}});
+ assert.equal((await pending).sandboxPolicy.type,'readOnly');assert.equal(ctx.get('permissionPresets').current({id:'old1'}),'read-only');
+});
+
+test('settings update abandons notification wait when connection changes',async t=>{
+ const {host,ctx}=await setup(t);await host.resume({resumeSessionId:'old1'});const pending=ctx.get('sharedSettings').update('old1',{effort:'low'});await tick();host.suspendShared();
+ await assert.rejects(()=>pending,/连接|确认/);
+});
+
+test('missing matching settings notification times out without claiming success or replaying',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});const service=ctx.get('sharedSettings');
+ const pending=service.update('old1',{effort:'low'});const rejected=assert.rejects(()=>pending,/尚未确认生效/);await tick();
+ await assert.rejects(()=>service.update('old1',{effort:'high'}),/设置修改/);
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{effort:'high'}});await rejected;
+ assert.equal(service.current('old1').effort,'high');assert.equal(rpc.calls.filter(c=>c.method==='thread/settings/update').length,1);assert.equal(host.live.get('old1').settingsUpdate,undefined);
+});
+
+test('shared permission presets request canonical profiles and await matching provenance',async t=>{
+ const {host,ctx,rpc}=await setup(t);const handle=await host.resume({resumeSessionId:'old1'});let sent;const original=rpc.request.bind(rpc);
+ rpc.request=async(method,params)=>{if(method==='thread/settings/update'){sent=params;return {}}return original(method,params)};
+ const pending=ctx.get('permissionPresets').set(handle.agent.session,'workspace-write');await tick();assert.deepEqual(sent,{threadId:'old1',permissions:':workspace',approvalPolicy:'on-request',approvalsReviewer:'user'});
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{activePermissionProfile:{id:':workspace',extends:null},sandboxPolicy:{type:'workspaceWrite',networkAccess:false,writableRoots:[]},approvalPolicy:'on-request',approvalsReviewer:'user'}});await pending;
+ assert.equal(ctx.get('permissionPresets').current(handle.agent.session),'workspace-write');
+});

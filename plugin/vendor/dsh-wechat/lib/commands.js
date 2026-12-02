@@ -76,6 +76,7 @@ const NATURAL_COMMANDS = new Map(Object.entries({
   停止跟随: 'mute', 有哪些模型: 'model', 当前设置: 'settings',
 }))
 const NATURAL_ARGUMENTS = [
+  [/^添加项目[ \t]+([^\r\n，,。！？!?；;]+)$/, 'workspace', 'add '],
   [/^配置项目(?:[ \t]+|[ \t]*[，,][ \t]*)([^\r\n，,。！？!?；;]+)$/, 'workspace'],
   [/^切换到[ \t]+([^\r\n，,。！？!?；;]+)$/, 'workspace'],
   [/^继续聊天[ \t]+([^\r\n，,。！？!?；;]+)$/, 'session'],
@@ -98,12 +99,12 @@ export function parseCommand(text) {
   if (!trimmed.startsWith('/')) {
     const name = NATURAL_COMMANDS.get(trimmed)
     if (name) return { name, args: '', raw: trimmed }
-    for (const [pattern, command] of NATURAL_ARGUMENTS) {
+    for (const [pattern, command, prefix = ''] of NATURAL_ARGUMENTS) {
       const matched = pattern.exec(trimmed)
       if (matched) {
         const args = matched[1].trim()
         if (!args || /(?:然后|并且|同时|并|再)(?:执行|运行|删除|修改|切换|打开|启动|停止)/.test(args)) return null
-        return { name: command, args, raw: trimmed }
+        return { name: command, args: prefix + args, raw: trimmed }
       }
     }
     return null
@@ -201,6 +202,7 @@ export function createCommands(bridge) {
       '',
       '有哪些项目 → 查看可用项目（/workspace）',
       '切换到 名称 → 选择项目，也可以说「配置项目，名称」',
+      '添加项目 "完整目录" → 登记已有文件夹；共享模式会通过桌面打开项目',
       '有哪些聊天 → 查看当前项目的聊天（/session）',
       '继续聊天 序号或标题 → 接着已有聊天处理',
       '开始新对话 → 下一条需求开启新聊天（/new）',
@@ -278,7 +280,7 @@ export function createCommands(bridge) {
       const applied = await bridge.setPermission(context.conversationKey, trimmed.replace(/\s+confirm$/, ''))
       return [
         `已切换本对话的权限模式：${applied.current ?? trimmed}`,
-        applied.changed ? '（记录在该会话里，重启后依然有效）' : '（本来就是该模式，没有变化）',
+        bridge.ctx?.get?.('sharedSettings') ? '微信发起的下一回合使用该设置；桌面发送可能采用桌面所选权限。' : applied.changed ? '（记录在该会话里，重启后依然有效）' : '（本来就是该模式，没有变化）',
       ].join('\n')
     },
 
@@ -505,6 +507,7 @@ export function createCommands(bridge) {
       const picked =
         Number.isInteger(index) && index >= 1 && index <= entries.length ? entries[index - 1].label : args
       const applied = await bridge.setModel(context.conversationKey, picked)
+      if (bridge.ctx?.get?.('sharedSettings')) return `已更新当前共享聊天模型：${applied}\n下一回合生效，桌面端同步。`
       return `已记录本会话模型：${applied}\n说「开始新对话」后，新聊天会使用该模型。`
     },
 
@@ -522,6 +525,7 @@ export function createCommands(bridge) {
       const picked =
         Number.isInteger(index) && index >= 1 && index <= entries.length ? entries[index - 1].label : args
       const applied = await bridge.setReasoning(context.conversationKey, picked)
+      if (bridge.ctx?.get?.('sharedSettings')) return `已更新当前共享聊天思考深度：${applied}\n下一回合生效，桌面端同步。`
       return `已记录本会话思考深度：${applied}\n说「开始新对话」后，新聊天会使用该档位。`
     },
 

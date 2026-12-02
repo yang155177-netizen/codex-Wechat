@@ -149,11 +149,11 @@ export class CodexCatalog {
   projects() {
     try {
       const result=[],state=this._state(),threads=this._metadata();
-      const add=(id,title,raw)=>{
+      const add=(id,title,raw,nativeProjectId)=>{
         if(typeof title!=='string' || !title.trim() || /[\x00-\x1f]/.test(title)) return;
         let root; try { root=directory(raw); } catch { return; }
         if(result.some(p=>pathKey(p.path)===pathKey(root)) || result.length>=MAX_PROJECTS) return;
-        result.push({id:String(id),path:root,title:title.slice(0,200),sessionIds:threads.filter(t=>pathKey(t.cwd)===pathKey(root)).map(t=>t.id)});
+        result.push({id:String(id),path:root,title:title.slice(0,200),...(nativeProjectId?{nativeProjectId}:{}),sessionIds:threads.filter(t=>pathKey(t.cwd)===pathKey(root)).map(t=>t.id)});
       };
       if(state) this._read(state,db=>{
         const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('projects','project_roots')").all();
@@ -161,7 +161,7 @@ export class CodexCatalog {
         const rows=db.prepare(`SELECT p.id,substr(p.name,1,200) AS name,
           CASE WHEN length(r.path)<=4096 THEN r.path ELSE NULL END AS path FROM projects p
           JOIN project_roots r ON r.project_id=p.id ORDER BY p.name,p.id,r.position LIMIT ?`).all(MAX_PROJECTS);
-        for(const row of rows) add(row.id,row.name,row.path);
+        for(const row of rows) add(row.id,row.name,row.path,row.id);
       });
       for(const row of this._registrations()) add(row.id,row.title,row.path);
       for(const thread of threads) add('cwd-'+createHash('sha256').update(pathKey(thread.cwd)).digest('hex').slice(0,24),path.basename(thread.cwd),thread.cwd);
@@ -170,6 +170,42 @@ export class CodexCatalog {
   }
 
   listWorkspaces() { return this.projects(); }
+
+  validateWorkspace(value,title) {
+    const root=directory(value);
+    if(typeof title!=='string'||!title.trim()||title.length>200||/[\x00-\x1f]/.test(title))throw unavailable();
+    return {path:root,title:title.trim()};
+  }
+
+  // Keep native identity here: the legacy directory list intentionally deduplicates paths.
+  // Never use that list to select a native project when two projects share a root.
+  nativeProjects() {
+    const state=this._state();if(!state)return [];
+    const rows=this._read(state,db=>{
+      if(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('projects','project_roots')").all().length!==2)return [];
+      return db.prepare(`SELECT p.id,substr(p.name,1,200) AS name,
+        CASE WHEN length(r.path)<=4096 THEN r.path ELSE NULL END AS path,
+        (SELECT count(*) FROM project_roots roots WHERE roots.project_id=p.id) AS rootCount
+        FROM projects p JOIN project_roots r ON r.project_id=p.id
+        ORDER BY p.name,p.id,r.position LIMIT ?`).all(MAX_PROJECTS+1);
+    });
+    if(rows.length>MAX_PROJECTS)throw unavailable();
+    const threads=this._metadata(),result=[];
+    for(const row of rows){
+      if(typeof row.id!=='string'||!row.id||row.id.length>200||/[\x00-\x1f]/.test(row.id))throw unavailable();
+      let validated;try{validated=this.validateWorkspace(row.path,row.name)}catch{continue;}
+      result.push({id:row.id,nativeProjectId:row.id,...validated,rootCount:row.rootCount,
+        sessionIds:threads.filter(t=>pathKey(t.cwd)===pathKey(validated.path)).map(t=>t.id)});
+    }
+    return result;
+  }
+
+  findNativeProject(value) {
+    const root=directory(value),matches=this.nativeProjects().filter(p=>pathKey(p.path)===pathKey(root));
+    const identities=new Set(matches.map(p=>p.nativeProjectId));
+    if(identities.size>1)throw Object.assign(Error('该目录属于多个桌面项目，请在桌面端选择明确的项目。'),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
+    return matches[0]??null;
+  }
 
   registerWorkspace(value,title) {
     try {

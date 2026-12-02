@@ -4,13 +4,31 @@ const validId=id=>typeof id==='string'||(typeof id==='number'&&Number.isFinite(i
 const scope=p=>typeof p?.threadId==='string'?p.threadId:typeof p?.thread?.id==='string'?p.thread.id:null;
 const approvals=new Set(['item/commandExecution/requestApproval','item/fileChange/requestApproval']);
 const question='item/tool/requestUserInput';
-const readMethods=new Set(['model/list','thread/read','thread/list','thread/start']);
+const readMethods=new Set(['model/list','thread/read','thread/list']);
 const turnFields=new Map([
   ['turn/start',new Set(['threadId','input'])],
   ['turn/steer',new Set(['threadId','input','expectedTurnId'])],
   ['turn/interrupt',new Set(['threadId','turnId'])],
 ]);
 const nativeId=id=>typeof id==='string'&&id.length>0&&id.length<=256;
+const efforts=new Set(['none','minimal','low','medium','high','xhigh','max','ultra']);
+function validSettings(p) {
+  if(!object(p)||!nativeId(p.threadId)||Object.keys(p).length<2||Object.keys(p).some(k=>!['threadId','model','effort','sandboxPolicy','approvalPolicy','permissions','approvalsReviewer'].includes(k)))return false;
+  if(own(p,'model')&&(!nativeId(p.model)||p.model.trim()!==p.model||/[\s\x00-\x1f]/.test(p.model)))return false;
+  if(own(p,'effort')&&!efforts.has(p.effort))return false;
+  if(own(p,'permissions')||own(p,'approvalsReviewer'))return Object.keys(p).length===4&&
+    [':read-only',':workspace',':danger-full-access'].includes(p.permissions)&&p.approvalsReviewer==='user'&&
+    p.approvalPolicy===(p.permissions===':danger-full-access'?'never':'on-request');
+  if(own(p,'sandboxPolicy')||own(p,'approvalPolicy')) {
+    if(own(p,'model')||own(p,'effort'))return false;
+    const x=p.sandboxPolicy;if(!object(x))return false;
+    const keys=Object.keys(x);
+    if(!((x.type==='readOnly'&&keys.length===1&&p.approvalPolicy==='on-request')||
+      (x.type==='workspaceWrite'&&keys.length===2&&x.networkAccess===false&&p.approvalPolicy==='on-request')||
+      (x.type==='dangerFullAccess'&&keys.length===1&&p.approvalPolicy==='never')))return false;
+  }
+  return true;
+}
 function spawnProof(m) {
   const p=m.params,i=p?.item;
   return m.method==='item/completed'&&i?.type==='collabAgentToolCall'&&i.tool==='spawnAgent'&&i.status==='completed'&&
@@ -64,6 +82,7 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
   for(const value of [maxPeers,maxPending,maxAuxPending,maxPeerPending,maxServerRequests,maxMessageBytes,maxSubscriptions,maxCachedItems,maxCachedItemBytes,maxChildRecords,maxChildMetadataBytes,requestTimeoutMs])
     if(!Number.isSafeInteger(value)||value<1)throw new TypeError('Limits must be positive integers');
   const peers=new Set(), pending=new Map(), server=new Map();
+  const settings=new Map();
   const items=new Map();let cachedItemBytes=0;
   const turns=new Map(),proofs=new Map(),retired=new Map();
   let childBytes=0,childRoutingDisabled=false;
@@ -73,8 +92,24 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
   // cannot consume the desktop's reserved request/transport capacity.
   const verificationPeer={key:'verify',send:()=>{},ids:new Map(),primary:false};
   let sequence=0n,peerSequence=0n,initResult,initSucceeded=false,initialized=false;
+  function observeSettings(threadId,value) {
+    if(!nativeId(threadId)||!object(value))return;
+    const result={};
+    if(nativeId(value.model))result.model=value.model;
+    const effort=value.effort??value.reasoningEffort;if(efforts.has(effort))result.effort=effort;
+    if(['on-request','never','untrusted','on-failure'].includes(value.approvalPolicy))result.approvalPolicy=value.approvalPolicy;
+    if(['user','auto_review','guardian_subagent'].includes(value.approvalsReviewer))result.approvalsReviewer=value.approvalsReviewer;
+    const profile=value.activePermissionProfile;
+    if(profile===null)result.activePermissionProfile=null;
+    else if(object(profile)&&nativeId(profile.id))result.activePermissionProfile={id:profile.id,...(profile.extends===null||nativeId(profile.extends)?{extends:profile.extends}:{})};
+    const policy=value.sandboxPolicy??value.sandbox;
+    if(object(policy)&&['readOnly','workspaceWrite','dangerFullAccess','externalSandbox'].includes(policy.type)&&Buffer.byteLength(JSON.stringify(policy))<=8192)result.sandboxPolicy=JSON.parse(JSON.stringify(policy));
+    if(!Object.keys(result).length)return;
+    settings.delete(threadId);while(settings.size>=maxSubscriptions)settings.delete(settings.keys().next().value);
+    settings.set(threadId,result);
+  }
   function disconnect(peer) {
-    peers.delete(peer);peer.closed=true;peer.subscriptions.clear();peer.derived.clear();peer.proofs.clear();
+    peers.delete(peer);peer.closed=true;peer.subscriptions.clear();peer.busy.clear();peer.derived.clear();peer.proofs.clear();
     for(const [id,p] of pending)if(p.peer===peer)pending.delete(id);
     peer.ids.clear();
     for(const s of server.values())s.recipients.delete(peer);
@@ -219,7 +254,7 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
     }
     if(pending.size>=maxPending){error(peer,m.id,-32003,'Pending request limit reached');return;}
     const id=`bridge:${peer.primary?'primary':peer.key}:${++sequence}`;
-    const p={peer,originalId:m.id,method:m.method,subscription,verification,cancellation,started:now()};
+    const p={peer,originalId:m.id,method:m.method,afterInitialize:initSucceeded,threadId:scope(m.params),subscription,verification,cancellation,started:now()};
     pending.set(id,p);peer.ids.set(m.id,id);
     try {sendBackend({...m,id},{primary:peer.primary===true});}catch(e){finish(id,p);throw e;}
   }
@@ -294,11 +329,22 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
       forward(peer,{...m,method:'thread/read',params:{threadId:id,includeTurns:false}},id);return;
     }
     const scoped=object(m.params)&&peer.subscriptions.has(m.params.threadId);
+    if(m.method==='bridge/getSettings'){
+      if(!scoped||Object.keys(m.params).length!==1){error(peer,m.id,-32602,'Selected root required');return;}
+      send(peer,{id:m.id,result:{threadSettings:settings.get(m.params.threadId)??null}});return;
+    }
+    if(m.method==='thread/settings/update'){
+      if(!scoped||!validSettings(m.params)){error(peer,m.id,-32602,'Invalid settings or selected root');return;}
+      if(childRoutingDisabled||peer.busy.has(m.params.threadId)||turns.has(m.params.threadId)||[...server.values()].some(s=>s.threadId===m.params.threadId)||[...pending.values()].some(p=>p.threadId===m.params.threadId&&['turn/start','turn/steer','thread/settings/update'].includes(p.method))){error(peer,m.id,-32001,'Wait for the current turn or settings update to finish');return;}
+      forward(peer,m);return;
+    }
     const allowedTurnFields=turnFields.get(m.method);
     const turn=allowedTurnFields&&scoped&&Object.keys(m.params).every(k=>allowedTurnFields.has(k));
     const resume=m.method==='thread/resume'&&scoped&&Object.keys(m.params).every(k=>['threadId','excludeTurns'].includes(k))&&
       (!own(m.params,'excludeTurns')||typeof m.params.excludeTurns==='boolean');
-    if(!readMethods.has(m.method)&&!turn&&!resume){error(peer,m.id,-32601,'Auxiliary method or thread is not allowed');return;}
+    const create=m.method==='thread/start'&&object(m.params)&&typeof m.params.cwd==='string'&&m.params.cwd.length>0&&m.params.cwd.length<=32767&&
+      !/[\x00-\x1f]/.test(m.params.cwd)&&Object.keys(m.params).every(k=>['cwd','projectId'].includes(k))&&(!own(m.params,'projectId')||nativeId(m.params.projectId));
+    if(!readMethods.has(m.method)&&!turn&&!resume&&!create){error(peer,m.id,-32601,'Auxiliary method or thread is not allowed');return;}
     forward(peer,m);
   }
   function backend(m) {
@@ -320,10 +366,15 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
         if(storeChild(proofs,v.key,{message}))for(const peer of peers)expandChildren(peer);
         return;
       }
+      if(!own(m,'error')&&['thread/start','thread/resume'].includes(p.method))observeSettings(m.result?.thread?.id,m.result);
       if(p.peer.primary&&p.method==='initialize'&&own(m,'result')&&!own(m,'error')){initSucceeded=true;initResult=m.result;}
+      // Some official desktop clients omit the optional initialized notification.
+      // A successful native response to a primary request sent AFTER the successful
+      // handshake proves readiness; pre-handshake requests and errors never do.
+      if(p.peer.primary&&p.method!=='initialize'&&p.afterInitialize&&initSucceeded&&own(m,'result')&&!own(m,'error'))initialized=true;
       if(p.subscription&&!own(m,'error')) {
         if(m.result?.thread?.id!==p.subscription){error(p.peer,p.originalId,-32603,'Thread validation returned a different thread');return;}
-        p.peer.subscriptions.add(p.subscription);send(p.peer,{id:p.originalId,result:{threadId:p.subscription}});
+        p.peer.subscriptions.add(p.subscription);if(m.result.thread.status?.type==='active')p.peer.busy.add(p.subscription);send(p.peer,{id:p.originalId,result:{threadId:p.subscription}});
         for(const peer of peers)removeDerived(peer,p.subscription);
         const turn=turns.get(p.subscription);if(turn)send(p.peer,turn.message);
         replayPending(p.peer,p.subscription);expandChildren(p.peer);return;
@@ -343,6 +394,12 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
         recipients.add(peer);send(peer,m);
       }
       return;
+    }
+    if(m.method==='thread/settings/updated')observeSettings(threadId,m.params?.threadSettings);
+    if(m.method==='thread/closed')settings.delete(threadId);
+    for(const peer of peers)if(peer.subscriptions.has(threadId)){
+      if(m.method==='turn/started'||(m.method==='thread/status/changed'&&m.params?.status?.type==='active'))peer.busy.add(threadId);
+      else if(m.method==='thread/closed'||(m.method==='thread/status/changed'&&m.params?.status?.type==='idle')||m.method==='turn/completed')peer.busy.delete(threadId);
     }
     let resolvedRecipients;
     observeChildren(m);
@@ -373,7 +430,7 @@ export function createDesktopMux({sendPrimary,sendBackend,maxPeers=8,maxPending=
     connectAux(sendCallback) {
       if(peers.size>=maxPeers)throw new Error('Auxiliary peer limit reached');
       if(typeof sendCallback!=='function')throw new TypeError('Auxiliary callback required');
-      const peer={key:`aux${++peerSequence}`,send:sendCallback,ids:new Map(),subscriptions:new Set(),derived:new Map(),proofs:new Set(),initialized:false,closed:false};
+      const peer={key:`aux${++peerSequence}`,send:sendCallback,ids:new Map(),subscriptions:new Set(),busy:new Set(),derived:new Map(),proofs:new Set(),initialized:false,closed:false};
       peers.add(peer);return {message:m=>receive(peer,m),disconnect:()=>disconnect(peer)};
     },
   };

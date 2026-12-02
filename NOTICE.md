@@ -22,4 +22,4 @@ Python 包和 wheel 保留 0.5.0；0.6 Node 宿主的版本由 [plugin/package.j
 
 Node 依赖由 `plugin/package.json` 与锁文件声明，Python 兼容依赖由 `pyproject.toml` 声明，各依赖许可归其项目所有。仓库不分发 Node.js、Python、Codex CLI、微信、浏览器、个人配置或登录数据。
 
-Codex CLI 由用户自行安装和认证。使用相同 CLI 或恢复相同持久线程，不表示本宿主与官方桌面端共享正在运行的后端进程、审批窗口或事件流。
+Codex CLI 由用户自行安装和认证。独立模式使用相同 CLI 或恢复相同持久线程，不表示与官方桌面共享运行后端。开发分支的桌面共享模式另有启动转发、原生状态同步和恢复流程，见 [说明](docs/desktop-shared.md)；没有修改或分发官方桌面程序。

@@ -41,8 +41,9 @@ export function jsonLineChannel(input,output,onMessage,onError,{maxLine=4*1024*1
   }};
 }
 
-export async function startDesktopProxy({nativeExecutable,nativeArgs,stateDir,cwd=process.cwd(),env=process.env,
+export async function startDesktopProxy({nativeExecutable,nativeArgs,stateDir,desktopExecutable,desktopUserData,cwd=process.cwd(),env=process.env,
   input=process.stdin,output=process.stdout,errorOutput=process.stderr}={}) {
+  desktopUserData??=env.CODEX_WECHAT_DESKTOP_USER_DATA||env.CODEX_ELECTRON_USER_DATA_PATH||undefined;
   if(typeof nativeExecutable!=='string'||!nativeExecutable||!Array.isArray(nativeArgs)||nativeArgs.some(x=>typeof x!=='string')||typeof stateDir!=='string'||!path.isAbsolute(stateDir))throw Error('Invalid desktop proxy configuration');
   protectStateDirectory(stateDir);
   const token=randomBytes(32).toString('hex'),sockets=new Set();
@@ -110,7 +111,10 @@ export async function startDesktopProxy({nativeExecutable,nativeArgs,stateDir,cw
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
     if(closing)throw Error('Native desktop backend exited during startup');
     origin=`http://127.0.0.1:${server.address().port}`;
-    writeFileSync(runtimePath,JSON.stringify({version:1,pid:process.pid,backendPid:child.pid,origin,token}),{mode:0o600,flag:'wx'});
+    const absolute=value=>typeof value==='string'&&value.length<=32767&&!value.includes('\0')&&path.isAbsolute(value);
+    const desktopLaunch=absolute(desktopExecutable)&&(desktopUserData===undefined||absolute(desktopUserData))?
+      {desktopExecutable,...(desktopUserData===undefined?{}:{desktopUserData})}:{};
+    writeFileSync(runtimePath,JSON.stringify({version:1,pid:process.pid,backendPid:child.pid,origin,token,...desktopLaunch}),{mode:0o600,flag:'wx'});
     sweepTimer=setInterval(()=>mux.sweep(),1000);sweepTimer.unref();
     return {runtimePath,close,done};
   }catch(e){await close(1);throw e;}
@@ -122,7 +126,8 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1]
     process.stderr.write('Invalid desktop bridge launch arguments\n');process.exitCode=1;
   }else{
     try{
-      const proxy=await startDesktopProxy({nativeExecutable:args[1],stateDir:args[3],nativeArgs:args.slice(5)});
+      const proxy=await startDesktopProxy({nativeExecutable:args[1],stateDir:args[3],nativeArgs:args.slice(5),
+        desktopExecutable:process.env.CODEX_WECHAT_DESKTOP_EXECUTABLE});
       for(const signal of ['SIGINT','SIGTERM'])process.once(signal,()=>{void proxy.close();});
       process.exitCode=(await proxy.done).code;
     }catch{process.stderr.write('Desktop bridge could not start\n');process.exitCode=1;}

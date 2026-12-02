@@ -132,3 +132,18 @@ upstream test suite remains available for regression checks.
 The follow confirmation now describes the selected backend mode. When attached to
 the desktop proxy it includes that desktop's same-chat work and approvals; the
 independent mode retains its existing scope notice.
+
+## Shared settings and desktop projects
+
+- `lib/bridge.js` uses the host's shared-settings service for the currently
+  selected desktop chat. Model, effort and permission changes require successful
+  native acknowledgment and a matching fresh settings event. Independent defaults
+  retain their previous behavior. Existing owner/full-access confirmation checks
+  remain in place.
+- The permission reply distinguishes native settings for the next WeChat turn
+  from the desktop permission picker's separately persisted preference. Desktop
+  submission can override that setting; the fork does not claim picker sync.
+- `lib/commands.js` accepts `添加项目 "完整目录"` through the existing awaited
+  workspace-add handler. Shared host registration uses the official desktop
+  project-opening entry point and waits for native project identity; no private
+  local registration is presented as desktop success.

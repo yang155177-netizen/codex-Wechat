@@ -65,6 +65,17 @@ test('local registration writes only component state and survives restart', t =>
   assert.throws(()=>reopened.registerWorkspace(folder,'bad\nname'));
 });
 
+test('native workspace lookup keeps empty project identity and rejects duplicate-root ambiguity',t=>{
+  const f=fixture(t);
+  assert.deepEqual(f.catalog.validateWorkspace(f.cwd,' Example '),{path:f.cwd,title:'Example'});
+  assert.equal(f.catalog.findNativeProject(f.cwd).nativeProjectId,'project-1');
+  assert.equal(f.catalog.projects()[0].nativeProjectId,'project-1');
+  assert.deepEqual(f.catalog.findNativeProject(f.cwd).sessionIds,[]);
+  f.db.prepare('INSERT INTO projects VALUES (?,?)').run('project-2','Same root');
+  f.db.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('project-2',f.cwd,0);
+  assert.throws(()=>f.catalog.findNativeProject(f.cwd),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
+});
+
 test('legacy history includes visible human and assistant text only', t => {
   const f=fixture(t); f.thread('one');
   fs.mkdirSync(path.join(f.codexHome,'sessions'));

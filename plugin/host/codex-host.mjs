@@ -13,15 +13,16 @@ const message=text=>({role:'assistant',content:[{type:'text',text}]})
 const BRIDGE_GUIDANCE='通过本地页面或微信服务用户。需要等待用户回答时优先使用 wechat_ask_user 工具；文件回传使用 wechat_send_file。所有执行仍遵循当前原生权限和审批。'
 
 export class CodexHost {
-  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),defaultModel=null,defaultPermission='read-only',web=null}) {
+  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),defaultModel=null,defaultPermission='read-only',web=null,desktopProjects=null}) {
     this.ctx=ctx;this.rpc=rpc;this.shared=rpc.ownsBackend===false;this.catalog=catalog;this.stateDir=stateDir
     this.mediaDir=path.resolve(mediaDir)
+    this.desktopProjects=desktopProjects
     this.defaultModel=defaultModel;this.defaultPermission=defaultPermission;this.web=web
     this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.toolSignals=new AsyncLocalStorage();this.models=[]
     this.pendingRequests=new Map();this.provisioning=new Map();this.resuming=new Map();this.retiredTurns=new Set();this.serial=0;this.closed=false
     this.available=!rpc.reconnecting;this.connectionEpoch=0
     this.children=new ChildThreads({interrupt:target=>this.shared?Promise.resolve():this.rpc.request('turn/interrupt',target)})
-    this.approvalItems=new Map()
+    this.approvalItems=new Map();this.sharedChoices=new Map()
     mkdirSync(stateDir,{recursive:true});this.statePath=path.join(stateDir,'host-sessions.json')
     this.saved=existsSync(this.statePath)?JSON.parse(readFileSync(this.statePath,'utf8')):{}
     if(!this.saved||Array.isArray(this.saved)||typeof this.saved!=='object')throw Error('Invalid host session state')
@@ -30,7 +31,8 @@ export class CodexHost {
   persist(){const temp=this.statePath+'.tmp';writeFileSync(temp,JSON.stringify(this.saved),{mode:0o600});renameSync(temp,this.statePath)}
   installServices(){
     const ctx=this.ctx
-    ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared})
+    ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared,sharedSettings:this.shared})
+    if(this.shared)ctx.set('sharedSettings',{current:id=>this.sharedChoices.get(id)??null,read:id=>this.readSharedSettings(id),update:(id,patch)=>this.updateSharedSettings(id,patch)})
     ctx.set('agents',{create:args=>this.create(args),resume:args=>this.resume(args),get:id=>this.live.get(id),
       list:()=>[...this.live.values()],roots:()=>[...this.live.values()],currentInitiator:()=>this.initiator.getStore()})
     ctx.set('sessions',{get:id=>this.live.get(id)?.session,list:()=>[...this.live.values()].map(a=>a.session)})
@@ -38,7 +40,7 @@ export class CodexHost {
     const host=this
     ctx.set('workspaceRegistry',{
       list:()=>this.catalog.listWorkspaces().map(p=>({...p,sessionIds:this.threadRows().filter(t=>normalize(t.cwd)===normalize(p.path)).map(t=>t.id)})),
-      create:(p,title)=>this.catalog.registerWorkspace(p,title),
+      create:(p,title)=>this.registerWorkspace(p,title),
       get archivedSessionIds(){const ids=host.catalog.threads({archived:true}).map(t=>t.id);return [...ids,...Object.entries(host.saved).filter(([,s])=>ids.includes(s.nativeId)).map(([id])=>id)]},
     })
     ctx.set('sessionQuery',{
@@ -52,16 +54,67 @@ export class CodexHost {
     ctx.set('agentDefaultModel',{currentSelection:()=>({provider:'codex',model:this.defaultModel??this.models[0]?.model??this.models[0]?.id??'default'})})
     ctx.set('llm',{listProviders:async()=>['codex'],listModels:async()=>this.models.map(m=>({id:m.model??m.id,name:m.displayName})),
       resolveModel:async(_provider,id)=>{const m=this.models.find(x=>(x.model??x.id)===id);return {reasoning:{efforts:(m?.supportedReasoningEfforts??[]).map(e=>({id:e.reasoningEffort,name:e.description})),defaultEffort:m?.defaultReasoningEffort}}}})
-    ctx.set('permissionPresets',{names:this.shared?[]:MODES,catalog:()=>({options:(this.shared?[]:MODES).map(value=>({value}))}),
-      current:s=>this.shared?'由桌面端管理':this.saved[s.id]?.permission??this.defaultPermission,
-      set:(s,name)=>{if(this.shared)throw Error('共享会话权限请在桌面端调整');if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
+    ctx.set('permissionPresets',{names:MODES,catalog:()=>({options:MODES.map(value=>({value}))}),
+      current:s=>this.shared?this.sharedPermission(s.id):this.saved[s.id]?.permission??this.defaultPermission,
+      set:(s,name)=>{if(this.shared){if(!MODES.includes(name))throw Error('Invalid permission mode');return this.updateSharedSettings(s.id,{permissions:name==='workspace-write'?':workspace':name==='read-only'?':read-only':':danger-full-access',approvalPolicy:name==='danger-full-access'?'never':'on-request',approvalsReviewer:'user'})};if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
     ctx.set('hostApi',{
-      registerProject:({path:directory,title})=>this.catalog.registerWorkspace(directory,title),
+      registerProject:({path:directory,title})=>this.registerWorkspace(directory,title),
       projects:()=>ctx.get('workspaceRegistry').list(),chats:cwd=>this.threadRows().filter(t=>!cwd||normalize(t.cwd)===normalize(cwd)),
       history:id=>this.history(id),settings:()=>({model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
         desktopConcurrency:this.shared?(this.available?'已连接桌面共享后端；现有聊天保留桌面设置，文件回传需启用桌面微信工具。':'等待桌面共享连接；请通过共享启动入口打开桌面。断开期间不接收新任务，旧操作不会自动重发。'):'仅本组件页面与微信共享实时状态；恢复外部桌面聊天前须让原客户端空闲。'}),
       send:args=>this.sendFromWeb(args),stop:async id=>{const a=this.live.get(id);if(!a)throw Error('Unknown session');await a.cancel();return {ok:true}},
     })
+  }
+  sharedPermission(id){
+    const p=this.sharedChoices.get(id);if(!p)return '未知（尚未观察到桌面设置）';
+    const type=p.sandboxPolicy?.type,profile=p.activePermissionProfile?.id;
+    if(profile&&![':read-only',':workspace',':danger-full-access'].includes(profile))return `自定义（${profile}）`;
+    if(type==='readOnly'&&p.approvalPolicy==='on-request')return 'read-only';
+    if(type==='workspaceWrite'&&p.sandboxPolicy.networkAccess===false&&p.approvalPolicy==='on-request'&&!p.sandboxPolicy.writableRoots?.length)return 'workspace-write';
+    if(type==='dangerFullAccess'&&p.approvalPolicy==='never')return 'danger-full-access';
+    return `自定义（${type??'未知'} / ${p.approvalPolicy??'未知'}）`;
+  }
+  async readSharedSettingsAfterSubscribe(id){return this.loadSharedSettings(id,true)}
+  async readSharedSettings(id){this.requireConnection();return this.loadSharedSettings(id)}
+  async loadSharedSettings(id,optional=false){
+    const saved=this.saved[id],agent=this.live.get(id);if(!saved||!agent){if(optional)return null;throw Error('请先选择共享聊天')}
+    const epoch=this.connectionEpoch,generation=this.rpc.generation,nativeId=saved.nativeId,revision={};
+    // One token per live agent bounds ordering metadata. A newer read or native
+    // settings event supersedes this snapshot, including its failure cleanup.
+    agent.settingsRevision=revision;
+    const connected=()=>!this.closed&&this.connectionEpoch===epoch&&this.rpc.generation===generation&&this.live.get(id)===agent&&this.saved[id]?.nativeId===nativeId;
+    const current=()=>connected()&&agent.settingsRevision===revision;
+    try{
+      const result=await this.rpc.request('bridge/getSettings',{threadId:nativeId});
+      if(!connected()){if(optional)return null;throw Error('桌面连接或聊天已变化，请重试读取设置')}
+      if(current()){if(result.threadSettings)this.sharedChoices.set(id,result.threadSettings);else this.sharedChoices.delete(id)}
+      return this.sharedChoices.get(id)??null;
+    }catch(error){
+      if(optional){if(current())this.sharedChoices.delete(id);return null}
+      if(connected()&&!current())return this.sharedChoices.get(id)??null;
+      if(error.code===-32601)throw Error('当前桌面版本不支持共享设置读取，请在桌面端调整');throw error;
+    }
+  }
+  async updateSharedSettings(id,patch){
+    this.requireConnection();const saved=this.saved[id],agent=this.live.get(id);if(!saved||!agent)throw Error('请先选择共享聊天');
+    if(agent.active||agent.queue.length||agent.settingsUpdate||[...this.pendingRequests.values()].some(r=>r.agent===agent))throw Error('请先停止或等当前回合或设置修改完成再切换设置');
+    const epoch=this.connectionEpoch,generation=this.rpc.generation,nativeId=saved.nativeId;
+    const connected=()=>!this.closed&&this.available&&this.connectionEpoch===epoch&&this.rpc.generation===generation&&this.live.get(id)===agent&&this.saved[id]?.nativeId===nativeId;
+    const matches=value=>value&&Object.entries(patch).every(([key,wanted])=>key==='permissions'?value.activePermissionProfile?.id===wanted:key==='sandboxPolicy'?Object.entries(wanted).every(([field,v])=>value.sandboxPolicy?.[field]===v):value[key]===wanted);
+    let finish,timer;const observed=new Promise(resolve=>{finish=resolve});
+    const update={observe:value=>{if(connected()&&matches(value))finish({settings:value})},cancel:()=>finish({error:Error('桌面连接或聊天已变化，设置结果尚未确认；请查看当前设置后重试')})};
+    agent.settingsUpdate=update;
+    try{
+      await this.rpc.request('thread/settings/update',{...patch,threadId:nativeId});
+      if(!connected())throw Error('桌面连接或聊天已变化，设置结果尚未确认；请查看当前设置后重试');
+      // The native acknowledgement may precede settings/updated. A cached snapshot
+      // is not evidence of this mutation; require a fresh matching native event.
+      timer=setTimeout(()=>finish({error:Error('桌面已接收修改，但尚未确认生效；请稍后查看当前设置，本次不会自动重发')}),5000);
+      const result=await observed;if(result.error)throw result.error;
+      if(!connected()||!matches(this.sharedChoices.get(id)))throw Error('聊天设置已再次变化，无法确认本次修改；请查看当前设置');
+      return this.sharedChoices.get(id);
+    }catch(error){if(error.code===-32601)throw Error('当前桌面版本不支持共享设置修改，请在桌面端调整');throw error}
+    finally{clearTimeout(timer);if(agent.settingsUpdate===update)delete agent.settingsUpdate}
   }
   async start(){
     if(this.rpc.reconnecting){
@@ -81,10 +134,11 @@ export class CodexHost {
   }
   suspendShared(){
     if(this.closed)return
-    this.available=false;this.connectionEpoch++
+    this.available=false;this.connectionEpoch++;this.sharedChoices.clear()
     for(const request of this.pendingRequests.values())request.abort.abort()
     this.pendingRequests.clear();this.approvalItems.clear()
     for(const agent of this.live.values()){
+      agent.settingsUpdate?.cancel()
       agent.queue.length=0
       // Keep the visible history offline, but only notifications from the next
       // connection may take precedence over that connection's fresh snapshot.
@@ -102,6 +156,7 @@ export class CodexHost {
       const saved=this.saved[agent.id]
       try{
         await this.rpc.subscribe(saved.nativeId);if(!current())return
+        await this.readSharedSettingsAfterSubscribe(agent.id);if(!current())return
         const {thread}=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true});if(!current())return
         if(thread.id!==saved.nativeId||normalize(thread.cwd)!==normalize(saved.cwd))throw Error('Conversation identity changed')
         if(thread.status?.type==='notLoaded'){await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true});if(!current())return}
@@ -141,20 +196,39 @@ export class CodexHost {
   }
   policy(mode){return mode==='danger-full-access'?{sandbox:'danger-full-access',approvalPolicy:'never',sandboxPolicy:{type:'dangerFullAccess'}}:
     {sandbox:mode,approvalPolicy:'on-request',sandboxPolicy:mode==='workspace-write'?{type:'workspaceWrite',networkAccess:false}:{type:'readOnly'}}}
+  registerWorkspace(directory,title){
+    if(this.shared){
+      this.requireConnection()
+      if(!this.desktopProjects)throw Error('当前桌面连接没有项目登记入口，请通过共享启动入口重新打开桌面。')
+      return this.desktopProjects.registerWorkspace(directory,title)
+    }
+    return this.catalog.registerWorkspace(directory,title)
+  }
   async create({sessionId,meta={},agentOptions,setup}={}){
     this.requireConnection()
+    const epoch=this.connectionEpoch,generation=this.rpc.generation
     const id=sessionId??'session-'+randomUUID();if(!/^[a-zA-Z0-9_-]{1,128}$/.test(id)||this.saved[id]||this.live.has(id)||this.provisioning.has(id)||this.catalog.threads().some(t=>t.id===id))throw Error('Session exists or invalid id')
     const cwd=meta.cwd??this.catalog.listWorkspaces()[0]?.path;if(!cwd)throw Error('请先登记项目目录')
     if(!this.catalog.listWorkspaces().some(p=>normalize(p.path)===normalize(cwd)))throw Error('Unregistered workspace')
     const p=this.policy(this.defaultPermission)
     this.provisioning.set(id,{cwd})
     let result
-    try{result=await this.rpc.request('thread/start',this.shared?{cwd}:{cwd,sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',
+    try{
+      let projectId
+      if(this.shared&&this.catalog.findNativeProject){
+        let project=this.catalog.findNativeProject(cwd)
+        if(!project){await this.registerWorkspace(cwd,this.catalog.listWorkspaces().find(p=>normalize(p.path)===normalize(cwd))?.title??path.basename(cwd));project=this.catalog.findNativeProject(cwd)}
+        if(!project?.nativeProjectId)throw Error('桌面项目登记尚未确认，未创建聊天。')
+        projectId=project.nativeProjectId
+        this.requireConnection()
+      }
+      if(this.shared&&(this.connectionEpoch!==epoch||this.rpc.generation!==generation))throw Error('桌面连接已变化，未创建聊天；请确认项目后重新发送。')
+      result=await this.rpc.request('thread/start',this.shared?{cwd,...(projectId?{projectId}:{})}:{cwd,sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',
       developerInstructions:BRIDGE_GUIDANCE,
       ...(this.rpc.options?.httpOnly?{modelProvider:'wechat_http'}:{}),
       ...(agentOptions?.model&&agentOptions.model!=='default'?{model:agentOptions.model}:{}),config:this.threadConfig(id)})}catch(error){this.provisioning.delete(id);throw error}
     this.saved[id]={nativeId:result.thread.id,cwd,createdAt:Date.now(),permission:this.defaultPermission,options:agentOptions??{},title:'新对话'};this.persist()
-    try{const handle=await this.makeAgent(id,agentOptions,setup);if(this.shared)await this.rpc.subscribe(result.thread.id);return handle}finally{this.provisioning.delete(id)}
+    try{const handle=await this.makeAgent(id,agentOptions,setup);if(this.shared){await this.rpc.subscribe(result.thread.id);await this.readSharedSettingsAfterSubscribe(id)};return handle}finally{this.provisioning.delete(id)}
   }
   async resume(args){
     this.requireConnection()
@@ -177,6 +251,7 @@ export class CodexHost {
         const read=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true})
         if(normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation directory changed')
         if(read.thread.status?.type==='notLoaded')await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true})
+        await this.readSharedSettingsAfterSubscribe(id)
         const turn=read.thread.turns?.findLast(t=>t.status==='inProgress')
         if(turn&&!this.retiredTurns.has(turn.id))this.observeTurn(handle.agent,turn.id)
         this.hydrateShared(handle.agent,read.thread.turns??[])
@@ -275,6 +350,7 @@ export class CodexHost {
     if(agent.queue.length)queueMicrotask(()=>this.pump(agent));else for(const done of agent.idleWaiters.splice(0))done()
   }
   onEvent(event){
+    if(this.shared&&event.method==='thread/settings/updated'){for(const [id,agent] of this.live)if(this.saved[id]?.nativeId===event.params?.threadId){agent.settingsRevision={};this.sharedChoices.set(id,event.params.threadSettings);agent.settingsUpdate?.observe(event.params.threadSettings)};return}
     try{return Promise.resolve(this.handleEvent(event)).catch(async error=>{await this.failBackend();throw error})}
     catch(error){return this.failBackend().then(()=>{throw error})}
   }
@@ -306,6 +382,7 @@ export class CodexHost {
     this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:agent.active.number}})
   }
   detach(agent){
+    agent.settingsUpdate?.cancel()
     agent.queue.length=0
     this.end(agent,{kind:'aborted'})
     this.live.delete(agent.id)
@@ -320,7 +397,7 @@ export class CodexHost {
       if(agent)this.observeTurn(agent,p.turnId)
       return this.children.verifyChild(p)
     }
-    if(this.shared&&agent&&method==='thread/closed'){this.detach(agent);return}
+    if(this.shared&&agent&&method==='thread/closed'){this.sharedChoices.delete(agent.id);this.detach(agent);return}
     if(this.shared&&agent&&(method==='turn/started'||method==='item/started'))this.observeTurn(agent,p.turn?.id??p.turnId)
     if(method==='item/started'&&p.threadId&&p.turnId&&p.item?.id){
       this.approvalItems.set(JSON.stringify([p.threadId,p.turnId,p.item.id]),p.item)

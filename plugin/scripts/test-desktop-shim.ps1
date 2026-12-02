@@ -17,7 +17,7 @@ using System.IO;
 using System.Web.Script.Serialization;
 class Fixture {
     static int Main(string[] args) {
-        File.WriteAllText(Environment.GetEnvironmentVariable("SHIM_TEST_REPORT"), new JavaScriptSerializer().Serialize(new { args = args, exe = System.Reflection.Assembly.GetExecutingAssembly().Location }));
+        File.WriteAllText(Environment.GetEnvironmentVariable("SHIM_TEST_REPORT"), new JavaScriptSerializer().Serialize(new { args = args, exe = System.Reflection.Assembly.GetExecutingAssembly().Location, desktop = Environment.GetEnvironmentVariable("CODEX_WECHAT_DESKTOP_EXECUTABLE") }));
         if (Array.IndexOf(args, "--interactive") >= 0) {
             var input = Console.OpenStandardInput();
             var output = Console.OpenStandardOutput();
@@ -109,6 +109,7 @@ class Fixture {
         $process.StartInfo.RedirectStandardError = $true
         $process.StartInfo.EnvironmentVariables['SHIM_TEST_REPORT'] = $report
         $stdout = New-Object IO.MemoryStream
+        $process.StartInfo.EnvironmentVariables['CODEX_WECHAT_DESKTOP_EXECUTABLE'] = 'inherited-untrusted.exe'
         $stderr = New-Object IO.MemoryStream
         try {
             Assert ($process.Start()) 'shim starts'
@@ -127,6 +128,8 @@ class Fixture {
             Assert ([Convert]::ToBase64String($stdout.ToArray()) -eq $expectedBytes) 'stdout raw bytes preserved'
             Assert ([Convert]::ToBase64String($stderr.ToArray()) -eq '/wCADQo=') 'stderr raw bytes preserved'
             $actual = Get-Content -LiteralPath $report -Raw -Encoding UTF8 | ConvertFrom-Json
+            $expectedDesktop = if ($proxied) { $script:configuredDesktop } else { 'inherited-untrusted.exe' }
+            Assert ($actual.desktop -eq $expectedDesktop) 'server launch metadata comes only from private configuration; passthrough preserves environment'
             $expected = if ($proxied) { @($proxy, '--native', $native, '--state-dir', $state, '--') + $arguments } else { $arguments }
             Assert ($actual.exe -eq $(if ($proxied) { $node } else { $native })) 'correct executable selected'
             Assert ($actual.args.Count -eq $expected.Count) 'argument count preserved'
@@ -136,12 +139,22 @@ class Fixture {
             $process.Dispose(); $stdout.Dispose(); $stderr.Dispose()
         }
     }
+    $script:configuredDesktop = $null
     Run-Case (@('--version') + $weird) $false
+    Run-Case @('app-server') $true
+    $sidecar = Join-Path $output 'desktop-shim.private.json'
+    $settings = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+    $settings | Add-Member -NotePropertyName desktopPath -NotePropertyValue $native
+    [IO.File]::WriteAllText($sidecar, ($settings | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+    $script:configuredDesktop = $native
     Run-Case (@('app-server', '--listen', 'stdio://') + $weird) $true
     Run-Case @('app-server', '--listen=stdio://') $true
     Run-Case @('app-server', '--listen', 'ws://127.0.0.1:4500') $false
     Run-Case @('app-server', '--listen=ws://127.0.0.1:4500') $false
     Run-Case @('app-server', '--listen') $false
+    # Desktop startup reads one JSON document with stdin closed, before any RPC session.
+    Run-Case @('app-server', '--print-startup-config', '--startup-client-info', '{"name":"codex_desktop"}') $false
+    Run-Case @('app-server', '--print-startup-config', '--startup-sign-out') $false
     Run-Case @('-c', 'key="app-server"', 'app-server') $true
     foreach ($arg in @('--help', '-h', '--version', 'generate-ts', 'generate-json-schema', 'daemon', 'proxy')) {
         Run-Case @('app-server', $arg) $false

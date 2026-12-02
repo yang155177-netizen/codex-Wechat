@@ -1730,7 +1730,7 @@ export class WechatBridge {
       userId: userIdOf(conversationKey),
       sessionId,
       workspace: await this.#workspaceFor(conversationKey),
-      model: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : agent ? describeAgentRoute(agent) : (this.#agentOptions(conversationKey) ? `${this.#agentOptions(conversationKey).provider}/${this.#agentOptions(conversationKey).model}` : null),
+      model: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? (service(this.ctx, 'sharedSettings')?.current(sessionId)?.model ?? '未知（尚未观察到桌面设置）') : agent ? describeAgentRoute(agent) : (this.#agentOptions(conversationKey) ? `${this.#agentOptions(conversationKey).provider}/${this.#agentOptions(conversationKey).model}` : null),
       agentPreset: agent
         ? (this.#safeLookup('agentPresets.composedPreset', () => service(this.ctx, 'agentPresets')?.composedPreset?.(agent.ctx)) ?? this.config.agentPreset ?? null)
         : (this.config.agentPreset ?? null),
@@ -1828,7 +1828,14 @@ export class WechatBridge {
 
   /** `/model <provider/model>`: remember a per-conversation model route. */
   async setModel(conversationKey, spec) {
-    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) throw new Error('共享会话的模型和思考深度请在桌面端调整')
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) {
+      const shared = service(this.ctx, 'sharedSettings'), id = this.store.sessionFor?.(conversationKey)
+      if (!shared || !id) throw new Error('请先选择桌面共享聊天；旧版本请在桌面端调整')
+      const model = String(spec).replace(/^codex\//, '')
+      if (!model || model.includes('/') || model.length > 256 || /\s/.test(model)) throw new Error('模型格式应为 codex/model 或模型名称')
+      await shared.update(id, { model })
+      return `codex/${model}`
+    }
     const [provider, model] = String(spec).split('/')
     if (!provider || !model) throw new Error('模型格式应为 provider/model，例如 deepseek-account/deepseek-flash')
     this.store.state.models = { ...(this.store.state.models ?? {}), [conversationKey]: { provider, model } }
@@ -1838,7 +1845,14 @@ export class WechatBridge {
 
   /** `/reasoning <effort>`: remember a per-conversation reasoning depth. */
   async setReasoning(conversationKey, effort) {
-    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) throw new Error('共享会话的模型和思考深度请在桌面端调整')
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) {
+      const shared = service(this.ctx, 'sharedSettings'), id = this.store.sessionFor?.(conversationKey)
+      if (!shared || !id) throw new Error('请先选择桌面共享聊天；旧版本请在桌面端调整')
+      const value = String(effort ?? '').trim()
+      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(value)) throw new Error('无效思考深度')
+      await shared.update(id, { effort: value })
+      return value
+    }
     const value = String(effort ?? '').trim()
     if (value.length === 0) throw new Error('思考深度不能为空')
     this.store.state.reasoning = { ...(this.store.state.reasoning ?? {}), [conversationKey]: value }
@@ -1854,7 +1868,7 @@ export class WechatBridge {
    * @returns {Promise<{ entries: Array<{ label: string, detail?: string }>, note: string|null }>}
    */
   async listModels() {
-    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return { entries: [], note: '模型由桌面端管理，请在桌面端查看或调整' }
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop && !service(this.ctx, 'sharedSettings')) return { entries: [], note: '模型由桌面端管理，请在桌面端查看或调整' }
     const llm = service(this.ctx, 'llm')
     if (!llm?.listProviders) return { entries: [], note: '当前 profile 没有模型服务，可直接用 /model provider/model 指定' }
     try {
@@ -1888,7 +1902,13 @@ export class WechatBridge {
    * @returns {Promise<{ entries: Array<{ label: string, detail?: string }>, current: string|null, note: string|null }>}
    */
   async listReasoningEfforts(conversationKey) {
-    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return { entries: [], current: null, note: '思考深度由桌面端管理，请在桌面端查看或调整' }
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) {
+      const shared = service(this.ctx, 'sharedSettings'), id = this.store.sessionFor?.(conversationKey)
+      const choice = shared?.current(id)
+      if (!choice?.model) return { entries: [], current: choice?.effort ?? null, note: '尚未观察到桌面模型设置；可用 /reasoning low 等明确设置' }
+      const info = await service(this.ctx, 'llm')?.resolveModel?.('codex', choice.model)
+      return { entries: (info?.reasoning?.efforts ?? []).map(e => ({ label: e.id, detail: e.name })), current: choice.effort ?? null, note: null }
+    }
     const options = this.#agentOptions(conversationKey)
     const current = options?.reasoningEffort ?? null
     const llm = service(this.ctx, 'llm')
@@ -2003,12 +2023,13 @@ export class WechatBridge {
     if (!service_.names?.includes(name)) {
       throw new Error(`没有这个权限模式：${name}（可选：${(service_.names ?? []).join(' / ')}）`)
     }
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop && !this.store.sessionFor(conversationKey)) throw new Error('请先选择桌面共享聊天')
     // A preset is a property of a live session, so make sure this chat has one.
     const { sessionId } = await this.ensureAgent(conversationKey, this.store.ownerUserId ?? userIdOf(conversationKey) ?? conversationKey)
     const live = service(this.ctx, 'sessions')?.get?.(sessionId)
     if (!live) throw new Error(`读不到会话 ${sessionId}（可能刚被回收，再发一条消息后重试）`)
     const before = service_.current?.(live) ?? null
-    service_.set(live, name)
+    await service_.set(live, name)
     const after = service_.current?.(live) ?? null
     this.logger.info?.(`permission for ${conversationKey} on ${sessionId}: ${before} -> ${after}`)
     return { sessionId, current: after, changed: before !== after }
@@ -2463,7 +2484,11 @@ export class WechatBridge {
 
   /** @returns {Promise<string>} the per-conversation settings summary. */
   async describeSettings(conversationKey) {
-    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) return '当前会话设置：\n· 模型、思考深度与权限：由桌面端管理，请在桌面端查看或调整。\n· 新聊天项目目录：' + await this.#workspaceFor(conversationKey)
+    if (service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop) {
+      const id = this.store.sessionFor?.(conversationKey), choice = service(this.ctx, 'sharedSettings')?.current(id)
+      const presets = service(this.ctx, 'permissionPresets')
+      return ['当前共享会话设置（来自桌面）：', `· 模型：${choice?.model ?? '未知'}`, `· 思考深度：${choice?.effort ?? '未知'}`, `· 权限：${id ? presets?.current?.({ id }) ?? '未知' : '未选择聊天'}`, '修改作用于当前聊天下一回合；新聊天继续使用桌面默认。'].join('\n')
+    }
     const options = this.#agentOptions(conversationKey)
     const workspace = await this.#workspaceFor(conversationKey)
     return [

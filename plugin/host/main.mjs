@@ -8,6 +8,7 @@ import { createWebHost } from './web.mjs'
 import { CodexRpc } from './rpc.mjs'
 import { DesktopConnection } from './desktop-connection.mjs'
 import { CodexCatalog } from './catalog.mjs'
+import { DesktopProjects } from './desktop-projects.mjs'
 import { CodexHost } from './codex-host.mjs'
 import { registerMcp } from './mcp.mjs'
 import { registerDesktopMcp } from './desktop-mcp.mjs'
@@ -78,7 +79,10 @@ export async function createApplication(input={},dependencies={}){
       res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true}))
       setImmediate(()=>void close().catch(()=>{process.exitCode=1}))
     }})
-    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,defaultModel:config.model,defaultPermission:config.defaultPermission,web})
+    const desktopProjects=rpc.ownsBackend===false?new DesktopProjects({catalog,getConnection:()=>({
+      ready:rpc.ready,generation:rpc.generation??0,...(rpc.current?.desktopLaunch??rpc.desktopLaunch??{}),
+    })}):null
+    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,defaultModel:config.model,defaultPermission:config.defaultPermission,web,desktopProjects})
     unregister=registerMcp(ctx,host,web)
     if(host.shared)unregisterDesktop=registerDesktopMcp(ctx,host,web)
     ctx.get('tools').register({name:'wechat_ask_user',description:'Ask the owner a concise question with optional choices; wait for the answer in WeChat or the local page.',

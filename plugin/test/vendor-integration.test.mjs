@@ -7,6 +7,13 @@ import { createContext } from '../host/context.mjs';
 import { apply } from '../vendor/dsh-wechat/lib/index.js';
 import { WechatBridge } from '../vendor/dsh-wechat/lib/bridge.js';
 import { parseCommand, createCommands, runCommand } from '../vendor/dsh-wechat/lib/commands.js';
+
+test('plain-language project registration uses the same desktop-aware workspace handler',()=>{
+ const text='添加项目 "C:\\Projects\\My Demo" 演示项目';
+ assert.deepEqual(parseCommand(text),{name:'workspace',args:'add "C:\\Projects\\My Demo" 演示项目',raw:text});
+ assert.equal(parseCommand('添加项目 C:\\Demo 然后删除文件'),null);
+ assert.equal(parseCommand('请解释如何添加项目 C:\\Demo'),null);
+});
 import { InteractionRouter, parseApprovalReply } from '../vendor/dsh-wechat/lib/approval.js';
 import { createTextUserMessage } from '../vendor/dsh-wechat/lib/harness.js';
 import { welcomeText } from '../vendor/dsh-wechat/lib/onboarding.js';
@@ -238,3 +245,8 @@ test('asynchronous native stop failure reaches command error handling without fa
  const pending=bridge.stopConversation('chat');const rejection=assert.rejects(pending,/native stop failed/)
  refuse(Error('native stop failed'));await rejection;await ctx.dispose()
 })
+
+test('shared permission command describes next-turn synchronization without claiming persistence',async()=>{
+ const commands=createCommands({ctx:{get:name=>name==='sharedSettings'?{}:undefined},describePermission:async()=>({current:'danger-full-access',presets:[]}),setPermission:async()=>({current:'read-only',changed:true})});
+ const reply=await commands.permission('read-only',{conversationKey:'chat',isOwner:true});assert.match(reply,/下一回合/);assert.doesNotMatch(reply,/重启后依然有效/);
+});

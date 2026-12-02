@@ -62,6 +62,9 @@ internal static class DesktopShim {
                 continue;
             }
             if (TakesValue(arg)) { i++; continue; }
+            // A one-shot startup policy read emits a single JSON document and
+            // uses closed stdin. It must bypass the live JSON-RPC proxy.
+            if (arg == "--print-startup-config") return false;
             if (arg == "--help" || arg == "-h" || arg == "--version" || arg == "-V" || arg == "help" ||
                 arg.StartsWith("generate-", StringComparison.Ordinal) || arg == "daemon" || arg == "proxy") return false;
         }
@@ -80,7 +83,8 @@ internal static class DesktopShim {
             if (String.Equals(native, ownPath, StringComparison.OrdinalIgnoreCase)) throw new IOException("Recursive native path");
             string executable = native;
             var forwarded = new List<string>();
-            if (IsServer(args)) {
+            bool server = IsServer(args);
+            if (server) {
                 executable = PathValue(config, "nodePath", false);
                 forwarded.Add(PathValue(config, "proxyPath", false));
                 forwarded.Add("--native"); forwarded.Add(native);
@@ -92,6 +96,14 @@ internal static class DesktopShim {
             foreach (string arg in forwarded) quoted.Add(Quote(arg));
             var start = new ProcessStartInfo(executable, String.Join(" ", quoted.ToArray()));
             start.UseShellExecute = false; start.CreateNoWindow = true;
+            if (server) {
+                start.EnvironmentVariables.Remove("CODEX_WECHAT_DESKTOP_EXECUTABLE");
+                if (config.ContainsKey("desktopPath")) {
+                    string desktop = PathValue(config, "desktopPath", false);
+                    if (!String.Equals(Path.GetExtension(desktop), ".exe", StringComparison.OrdinalIgnoreCase)) throw new IOException("Invalid desktop executable");
+                    start.EnvironmentVariables["CODEX_WECHAT_DESKTOP_EXECUTABLE"] = desktop;
+                }
+            }
             start.RedirectStandardInput = true; start.RedirectStandardOutput = true; start.RedirectStandardError = true;
             using (var child = Process.Start(start)) {
                 // Input may remain open when child exits. A background thread

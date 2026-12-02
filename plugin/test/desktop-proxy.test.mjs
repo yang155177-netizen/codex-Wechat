@@ -41,10 +41,12 @@ else if(m.method==='turn/start'){send({id:m.id,result:{turn:{id:'turn-1'}}});sen
 else if(m.id!==undefined&&m.method)send({id:m.id,result:{pid:process.pid}});
 });`);
   const input=new PassThrough(),output=new PassThrough(),stderr=new PassThrough();const next=mailbox(output);
-  const proxy=await startDesktopProxy({nativeExecutable:process.execPath,nativeArgs:[fixture,'中文 path','--test'],stateDir:path.join(root,'private'),input,output,errorOutput:stderr,env:{...process.env,DESKTOP_PROXY_TEST:'preserved'}});
+  const proxy=await startDesktopProxy({nativeExecutable:process.execPath,nativeArgs:[fixture,'中文 path','--test'],stateDir:path.join(root,'private'),desktopExecutable:process.execPath,input,output,errorOutput:stderr,env:{...process.env,DESKTOP_PROXY_TEST:'preserved',CODEX_WECHAT_DESKTOP_USER_DATA:root,CODEX_ELECTRON_USER_DATA_PATH:path.join(root,'wrong-profile')}});
   t.after(()=>proxy.close());
   const runtime=JSON.parse(readFileSync(proxy.runtimePath,'utf8'));
   assert.match(runtime.origin,/^http:\/\/127\.0\.0\.1:\d+$/);assert.ok(runtime.token.length>=40);
+  assert.equal(runtime.desktopExecutable,process.execPath);assert.equal(runtime.desktopUserData,root);
+  assert.equal(runtime.DESKTOP_PROXY_TEST,undefined);
   assert.equal((await connect(runtime,{Authorization:'Bearer wrong'})).status,401);
   assert.equal((await connect(runtime,{Origin:'https://untrusted.example'})).status,403);
   assert.equal((await connect(runtime,{Host:'untrusted.example'})).status,403);

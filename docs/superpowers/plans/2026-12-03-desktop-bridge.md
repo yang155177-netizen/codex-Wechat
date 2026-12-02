@@ -25,7 +25,7 @@ Files: create `plugin/host/desktop-proxy.mjs`, `plugin/host/desktop-rpc.mjs`, co
 - [x] Implement desktop stdio + native child lifecycle, bounded framing and output queues.
 - [x] Add local auxiliary endpoint with private random credential and strict authentication before initialization.
 - [x] Verify disconnect, malformed input, backpressure and unexpected backend exit.
-- [ ] Start one real temporary native backend with two simulated frontends; verify same thread, external turn observation, competing approvals and stop.
+- [x] Start one real temporary native backend with two simulated frontends; verify same thread, external turn observation, competing approvals and stop.
 
 ## 3. Shared-mode host adapter
 
@@ -42,9 +42,9 @@ Files: modify `plugin/host/codex-host.mjs`, `plugin/host/main.mjs`, and adapter 
 
 Files: new launcher and restore scripts under `plugin/scripts/`, docs and tests.
 
-- [ ] Verify the installed app accepts the supported CLI override in an isolated desktop instance.
-- [ ] Preserve the original executable/arguments/environment and non-app-server commands.
-- [ ] Provide rollback before switching the normal launch path.
+- [x] Verify the installed app accepts the supported CLI override in an isolated desktop instance.
+- [x] Preserve the original executable/arguments/environment and non-app-server commands.
+- [x] Provide rollback before switching the normal launch path.
 - [ ] Verify actual desktop-to-WeChat and WeChat-to-desktop turns and approval choices, plus restart and disconnect.
 - [ ] Update parity documentation only with observed evidence, then package, privacy-scan and publish.
 
@@ -82,6 +82,27 @@ The integrated review additionally found and fixed an un-awaited WeChat stop cal
 
 ## Remaining full-parity work
 
-- [ ] Complete actual official desktop-window activation and bidirectional UI acceptance. A fresh isolated browser profile, including a second attempt using the existing native Codex configuration, still stops at the official organization-settings loading dialog. No safety check has been bypassed.
-- [ ] Enable explicit WeChat model, reasoning-effort, and permission changes in shared mode. The current adapter truthfully directs these changes to the desktop. Installed CLI schema exposes `thread/settings/update` and `thread/settings/updated`; verify these on temporary native threads before extending the scoped bridge.
+- [x] Complete actual official desktop-window activation and bidirectional UI acceptance. The shim startup-config routing bug is fixed without bypassing native policy checks; a synthetic phrase was recalled across the real desktop and WeChat on the same native chat.
+- [x] Enable explicit WeChat model, reasoning-effort, and permission changes in shared mode. Native settings confirmation and race fences are implemented. Desktop effort display was verified. The desktop permission picker has its own persisted preference and may override the native setting on its next submission; the UI is not claimed to synchronize.
+- [x] Complete actual desktop project registration and chat-to-project identity acceptance.
 - [ ] Reconcile the final capability matrix against the vendored dsh-wechat behavior contract, then package and publish the verified result. The current development branch is not a claim of full parity.
+
+## Official desktop follow-up evidence
+
+The organization-settings error was traced to our shim, not an account or policy failure. The official app invokes `app-server --print-startup-config` as a one-shot command with closed stdin. Routing that through the live proxy terminated the policy read. A failing Windows regression reproduced the misclassification; native passthrough fixed it. Both the original native executable and the rebuilt shim then returned valid startup configuration, without bypassing policy validation.
+
+The official desktop also became usable before sending the standalone `initialized` notification expected by the fixture client. Auxiliary readiness now accepts a successful matched primary response to a request issued after a successful initialize response. Requests sent before the handshake, errors and unmatched replies cannot establish readiness; the proxy does not fabricate a notification. The restarted official app accepted an auxiliary connection.
+
+In a separate official desktop window, a new chat remembered a synthetic test phrase. WeChat selected that exact native chat and correctly recalled the phrase. The WeChat question and answer appeared in the desktop conversation. Changing reasoning effort to `low` through WeChat changed the desktop model control to its light-effort label; `high` was restored. Native model connections retried before returning; this was observed rather than counted as immediate response latency.
+
+Shared settings now await a fresh matching native settings notification as well as successful acknowledgment, with disconnect, competing-update and stale-response fences. Permission presets use the installed native built-in profile identifiers. A native probe verified read-only and workspace profiles and their effective sandbox settings. WeChat correctly confirmed the read-only profile after the fix. The current desktop permission picker still showed its previous full-access label; that UI mismatch remains under investigation and is not counted as permission-picker synchronization.
+
+The resulting full host suite passed 274 tests. Global desktop MCP registration was installed using the owned-entry launcher path; its private recovery record is retained.
+
+Actual official desktop file acceptance then passed: the same native file-change approval was visible in the desktop and WeChat, one-time approval created the exact synthetic test file, and a separately approved native MCP call delivered it as a 40-byte WeChat file card. The native event stream contained completed fileChange and wechat_send_file calls and no shell command. A subsequent native Codex desktop list_projects call from WeChat identified both existing test/user project names correctly.
+
+Project registration now uses the official desktop --open-project entry point rather than directly writing sidebar state. The host awaits native project identity, rejects duplicate-root ambiguity, and includes projectId when starting a new shared chat. Registration failure leaves no chat or lingering provisioning slot. Transport metadata preserves the desktop executable and selected profile. Real testing found that the desktop removes CODEX_ELECTRON_USER_DATA_PATH from its child environment; a separately preserved launcher value fixes wrong-window routing. The mistaken new-folder prompt was cancelled without granting trust.
+
+The corrected live WeChat test registered a synthetic empty subdirectory of the existing test project. The official confirmation appeared in the intended isolated desktop. After confirmation, its sidebar showed the new project and WeChat returned registration success. A subsequent WeChat message started a native chat whose projectId matched that project; both WeChat and the official desktop displayed the exact expected answer. The model connection retried and took 1 minute 54 seconds; this latency is not attributed to project routing. Independent code review reproduced a reconnect during registration-to-chat handoff; a generation/epoch fence and failing-then-passing regression now prevent that request from being sent to a replacement connection.
+
+Checkpoint verification: 288 host tests, 259 vendored upstream tests, Windows PowerShell 5 shim/bridge/tools checks, and PowerShell 5 plus 7 launcher checks passed. A targeted changed-file privacy scan found no known local account paths, identifiers or credential patterns. The original WeChat chat binding and independent production host were restored; only the isolated test desktop was closed. Permanent shared-mode deployment and a new release package remain outstanding.

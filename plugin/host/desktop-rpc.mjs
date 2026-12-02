@@ -1,4 +1,5 @@
 import http from 'node:http';
+import path from 'node:path';
 import {lstatSync,readFileSync} from 'node:fs';
 import {CodexRpc} from './rpc.mjs';
 import {jsonLineChannel} from './desktop-proxy.mjs';
@@ -37,6 +38,9 @@ export class DesktopRpc extends CodexRpc {
       });
       const result=await this._request('initialize',{clientInfo:{name:'codex_wechat_auxiliary',version:'0.6.0'},capabilities:{experimentalApi:true}});
       if(this.closed)throw this.failure??Error('Desktop bridge closed during initialization');
+      const absolute=value=>typeof value==='string'&&value.length<=32767&&!value.includes('\0')&&path.isAbsolute(value);
+      this.desktopLaunch=absolute(runtime.desktopExecutable)&&(runtime.desktopUserData===undefined||absolute(runtime.desktopUserData))?
+        {desktopExecutable:runtime.desktopExecutable,...(runtime.desktopUserData===undefined?{}:{desktopUserData:runtime.desktopUserData})}:null;
       this.ready=true;return result;
     }catch(error){this._fail(error);throw error;}
   }

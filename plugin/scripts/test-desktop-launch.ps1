@@ -16,7 +16,7 @@ using System.Web.Script.Serialization;
 class DesktopFixture {
     static void Main(string[] args) {
         string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
-        File.WriteAllText(exe + ".json", new JavaScriptSerializer().Serialize(new { cli = Environment.GetEnvironmentVariable("CODEX_CLI_PATH"), args = args }));
+        File.WriteAllText(exe + ".json", new JavaScriptSerializer().Serialize(new { cli = Environment.GetEnvironmentVariable("CODEX_CLI_PATH"), profile = Environment.GetEnvironmentVariable("CODEX_WECHAT_DESKTOP_USER_DATA"), electronProfile = Environment.GetEnvironmentVariable("CODEX_ELECTRON_USER_DATA_PATH"), args = args }));
         while (!File.Exists(exe + ".stop")) Thread.Sleep(25);
     }
 }
@@ -113,6 +113,16 @@ class DesktopFixture {
     Assert ([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'Process') -ceq $beforeProcess) 'process environment unchanged'
     Assert ([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'User') -ceq $beforeUser) 'user environment unchanged'
     Assert ([Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'Machine') -ceq $beforeMachine) 'machine environment unchanged'
+    Remove-Item -LiteralPath ($app + '.stop'), ($app + '.json')
+    $profile = Join-Path $fixtureRoot 'custom desktop profile'
+    [IO.Directory]::CreateDirectory($profile) | Out-Null
+    $custom = & $launcher start -PrivateDir $private -UserDataPath $profile
+    $customProcess = [Diagnostics.Process]::GetProcessById($custom.processId); $fixtureProcesses += $customProcess
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not (Test-Path -LiteralPath ($app + '.json')) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
+    $observed = Get-Content -LiteralPath ($app + '.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert ($observed.args.Count -eq 1 -and $observed.args[0] -ceq ('--user-data-dir=' + $profile)) 'custom profile targets exact Electron instance'
+    Assert ($observed.profile -ceq $profile -and $observed.electronProfile -ceq $profile) 'profile metadata survives desktop filtering of its own environment key'
     'PASS: isolated prepare/start/status/restore; exact paths, live process refusal, child-only environment, ownership, and normal-profile arguments.'
 } catch {
     Write-Host $_.Exception.Message

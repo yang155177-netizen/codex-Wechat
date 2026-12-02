@@ -13,6 +13,14 @@ function fixture(options={}) {
 }
 const approval=(id=9,threadId='a')=>({id,method:'item/commandExecution/requestApproval',params:{threadId,turnId:'turn',command:'full preview',availableDecisions:['accept','decline','cancel']}});
 
+test('auxiliary chat creation accepts project identity without configuration overrides',()=>{
+ const f=fixture();f.ready();
+ const params={cwd:'C:/project',projectId:'project1'};f.peer.message({id:40,method:'thread/start',params});assert.deepEqual(f.native.at(-1).params,params);f.reply({thread:{id:'new'}});
+ for(const params of [{cwd:'C:/project',projectId:''},{cwd:'C:/project',projectId:4},{cwd:'C:/project',config:{x:1}},{cwd:'C:/project',approvalPolicy:'never'},{cwd:'C:/project',developerInstructions:'override'},{projectId:'project1'},null]){
+  const before=f.native.length;f.peer.message({id:41,method:'thread/start',params});assert.equal(f.native.length,before);assert.ok(f.received.at(-1).error);
+ }
+});
+
 test('readiness requires both native success and primary initialized',()=>{
  const f=fixture();f.peer.message({id:1,method:'initialize'});assert.equal(f.received.at(-1).error.code,-32001);
  f.mux.primary({id:2,method:'initialize',params:{x:1}});assert.deepEqual(f.native.at(-1).params,{x:1});f.reply({ok:true});
@@ -99,6 +107,7 @@ test('shared turn operations cannot override native thread configuration',()=>{
   ['turn/steer',{threadId:'a',input:[],expectedTurnId:'turn',sandboxPolicy:{}}],
   ['turn/interrupt',{threadId:'a',turnId:'turn',extra:true}],
   ['turn/start',null],['turn/start',[]],['turn/steer','a'],
+  ['thread/start',{cwd:'/new',model:'new-model',approvalPolicy:'on-request'}],
  ]){
   const n=f.native.length;f.peer.message({id:200,method,params});assert.equal(f.native.length,n,method);assert.ok(f.received.at(-1).error);
  }
@@ -106,7 +115,7 @@ test('shared turn operations cannot override native thread configuration',()=>{
   ['turn/start',{threadId:'a',input:[]}],
   ['turn/steer',{threadId:'a',input:[],expectedTurnId:'turn'}],
   ['turn/interrupt',{threadId:'a',turnId:'turn'}],
-  ['thread/start',{cwd:'/new',model:'new-model',approvalPolicy:'on-request'}],
+  ['thread/start',{cwd:'/new'}],
  ]){
   const n=f.native.length;f.peer.message({id:201,method,params});assert.equal(f.native.length,n+1,method);assert.deepEqual(f.native.at(-1).params,params);f.reply({});
  }
@@ -308,4 +317,63 @@ test('preview cache count and bytes are bounded and completed scopes are retired
   const f=fixture();f.ready();f.mux.backend(itemEvent());f.mux.backend(ending);f.mux.backend(fileApproval());const n=f.received.length;f.subscribe();assert.equal(f.received.slice(n).some(m=>m.method==='item/started'),false);
  }
  const f=fixture({maxCachedItemBytes:1});f.ready();f.mux.backend(itemEvent());f.mux.backend(fileApproval());const n=f.received.length;f.subscribe();assert.equal(f.received.slice(n).some(m=>m.method==='item/started'),false);
+});
+
+test('shared settings are observed, scoped, filtered and mutable only while idle',()=>{
+ const f=fixture();f.ready();f.subscribe();
+ f.peer.message({id:201,method:'bridge/getSettings',params:{threadId:'a'}});assert.deepEqual(f.received.at(-1).result,{threadSettings:null});
+ f.mux.primary({id:202,method:'thread/resume',params:{threadId:'a'}});f.reply({thread:{id:'a'},model:'gpt-test',reasoningEffort:'high',approvalPolicy:'on-request',sandbox:{type:'readOnly'},secret:'hidden'});
+ f.peer.message({id:203,method:'bridge/getSettings',params:{threadId:'a'}});assert.equal(f.received.at(-1).result.threadSettings.model,'gpt-test');assert.equal(f.received.at(-1).result.threadSettings.effort,'high');assert.equal(f.received.at(-1).result.threadSettings.secret,undefined);
+ const params={threadId:'a',effort:'low'};f.peer.message({id:204,method:'thread/settings/update',params});assert.deepEqual(f.native.at(-1).params,params);f.reply({});
+ const event={method:'thread/settings/updated',params:{threadId:'a',threadSettings:{model:'gpt-test',effort:'low'}}};f.mux.backend(event);assert.deepEqual(f.desktop.at(-1),event);assert.deepEqual(f.received.at(-1),event);
+ for(const bad of [{threadId:'b',effort:'low'},{threadId:'a',effort:'bogus'},{threadId:'a',model:'x'.repeat(257)},{threadId:'a',cwd:'/evil'},{threadId:'a',approvalPolicy:'never'},{threadId:'a',sandboxPolicy:{type:'workspaceWrite',networkAccess:true},approvalPolicy:'on-request'},{threadId:'a'}]){const n=f.native.length;f.peer.message({id:205,method:'thread/settings/update',params:bad});assert.equal(f.native.length,n);assert.ok(f.received.at(-1).error)}
+ f.mux.backend({method:'turn/started',params:{threadId:'a',turn:{id:'busy'}}});const n=f.native.length;f.peer.message({id:206,method:'thread/settings/update',params});assert.equal(f.native.length,n);assert.ok(f.received.at(-1).error);
+});
+
+test('settings refuse an already active root at subscription and allow only exact permission pairs',()=>{
+ const f=fixture();f.ready();f.peer.message({id:1,method:'bridge/subscribe',params:{threadId:'a'}});f.reply({thread:{id:'a',status:{type:'active'}}});
+ const update=()=>f.peer.message({id:2,method:'thread/settings/update',params:{threadId:'a',sandboxPolicy:{type:'readOnly'},approvalPolicy:'on-request'}});
+ let n=f.native.length;update();assert.equal(f.native.length,n);assert.ok(f.received.at(-1).error);
+ f.mux.backend({method:'thread/status/changed',params:{threadId:'a',status:{type:'idle'}}});update();assert.equal(f.native.at(-1).method,'thread/settings/update');f.reply({});
+ for(const sandboxPolicy of [{type:'workspaceWrite',networkAccess:false},{type:'dangerFullAccess'}]){f.peer.message({id:3,method:'thread/settings/update',params:{threadId:'a',sandboxPolicy,approvalPolicy:sandboxPolicy.type==='dangerFullAccess'?'never':'on-request'}});assert.equal(f.native.at(-1).params.sandboxPolicy.type,sandboxPolicy.type);f.reply({})}
+});
+
+test('settings cache is bounded, read-only, and never learns unacknowledged requests',()=>{
+ const f=fixture({maxSubscriptions:1});f.ready();
+ for(const id of ['a','b']){f.mux.primary({id,method:'thread/start',params:{}});f.reply({thread:{id},model:id,reasoningEffort:'medium'})}
+ f.subscribe('a');const n=f.native.length;f.peer.message({id:11,method:'bridge/getSettings',params:{threadId:'a'}});assert.equal(f.received.at(-1).result.threadSettings,null);assert.equal(f.native.length,n);
+ f.peer.message({id:12,method:'bridge/getSettings',params:{threadId:'b'}});assert.ok(f.received.at(-1).error);
+ f.peer.message({id:13,method:'thread/settings/update',params:{threadId:'a',effort:'low'}});f.mux.backend({id:f.native.at(-1).id,error:{code:-32601,message:'unsupported'}});f.peer.message({id:14,method:'bridge/getSettings',params:{threadId:'a'}});assert.equal(f.received.at(-1).result.threadSettings,null);
+ const before=f.native.length;f.peer.message({id:15,method:'thread/settings/update',params:{threadId:'a',model:'x',sandboxPolicy:{type:'dangerFullAccess'},approvalPolicy:'never'}});assert.equal(f.native.length,before);
+});
+
+test('advertised extended reasoning levels can cross the settings boundary',()=>{
+ const f=fixture();f.ready();f.subscribe();for(const effort of ['max','ultra']){f.peer.message({id:44,method:'thread/settings/update',params:{threadId:'a',effort}});assert.equal(f.native.at(-1).params.effort,effort);f.reply({})}
+});
+
+test('primary post-handshake success attests readiness when desktop omits initialized',()=>{
+ const f=fixture();f.mux.primary({id:1,method:'initialize'});f.reply({userAgent:'native'});
+ f.peer.message({id:2,method:'initialize'});assert.equal(f.received.at(-1).error.code,-32001);
+ f.mux.primary({id:3,method:'thread/list',params:{}});const failed=f.native.at(-1).id;
+ f.mux.backend({id:failed,error:{code:-32001,message:'not initialized'}});f.peer.message({id:4,method:'initialize'});assert.equal(f.received.at(-1).error.code,-32001);
+ f.mux.primary({id:5,method:'thread/list',params:{}});f.reply({data:[]});
+ f.peer.message({id:6,method:'initialize'});assert.deepEqual(f.received.at(-1).result,{userAgent:'native'});
+ assert.equal(f.native.some(m=>m.method==='initialized'),false,'does not invent desktop notifications');
+});
+
+test('pre-handshake, failed-handshake and unmatched responses cannot attest readiness',()=>{
+ const f=fixture();f.mux.primary({id:1,method:'thread/list'});const early=f.native.at(-1).id;
+ f.mux.primary({id:2,method:'initialize'});f.mux.backend({id:f.native.at(-1).id,error:{code:1,message:'bad handshake'}});
+ f.mux.primary({id:3,method:'thread/list'});f.reply({data:[]});f.peer.message({id:4,method:'initialize'});assert.ok(f.received.at(-1).error);
+ f.mux.primary({id:5,method:'initialize'});f.reply({userAgent:'native'});
+ f.mux.backend({id:early,result:{data:[]}});f.mux.backend({id:'unmatched',result:{}});
+ f.peer.message({id:6,method:'initialize'});assert.ok(f.received.at(-1).error);
+ f.mux.primary({id:7,method:'thread/list'});f.mux.backend({id:f.native.at(-1).id});f.peer.message({id:8,method:'initialize'});assert.ok(f.received.at(-1).error);
+});
+
+test('canonical built-in permission profiles preserve provenance and reject arbitrary policy routing',()=>{
+ const f=fixture();f.ready();f.subscribe();
+ for(const permissions of [':read-only',':workspace',':danger-full-access']){const params={threadId:'a',permissions,approvalPolicy:permissions===':danger-full-access'?'never':'on-request',approvalsReviewer:'user'};f.peer.message({id:71,method:'thread/settings/update',params});assert.deepEqual(f.native.at(-1).params,params);f.reply({})}
+ for(const bad of [{permissions:'custom',approvalPolicy:'on-request',approvalsReviewer:'user'},{permissions:':workspace',approvalPolicy:'never',approvalsReviewer:'user'},{permissions:':workspace',approvalPolicy:'on-request',approvalsReviewer:'auto_review'},{permissions:':read-only',approvalPolicy:'on-request'},{permissions:':read-only',approvalPolicy:'on-request',approvalsReviewer:'user',sandboxPolicy:{type:'readOnly'}},{permissions:':read-only',approvalPolicy:'on-request',approvalsReviewer:'user',effort:'low'},{approvalsReviewer:'user',effort:'low'}]){const n=f.native.length;f.peer.message({id:72,method:'thread/settings/update',params:{threadId:'a',...bad}});assert.equal(f.native.length,n);assert.ok(f.received.at(-1).error)}
+ f.mux.backend({method:'thread/settings/updated',params:{threadId:'a',threadSettings:{activePermissionProfile:{id:':read-only',extends:null,secret:'hidden'},approvalsReviewer:'user'}}});f.peer.message({id:73,method:'bridge/getSettings',params:{threadId:'a'}});assert.deepEqual(f.received.at(-1).result.threadSettings,{activePermissionProfile:{id:':read-only',extends:null},approvalsReviewer:'user'});
 });

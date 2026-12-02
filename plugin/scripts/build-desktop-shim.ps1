@@ -16,7 +16,8 @@ param(
     [Parameter(Mandatory)][string]$NodePath,
     [Parameter(Mandatory)][string]$ProxyPath,
     [Parameter(Mandatory)][string]$StateDir,
-    [Parameter(Mandatory)][string]$OutputDir
+    [Parameter(Mandatory)][string]$OutputDir,
+    [string]$DesktopPath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,8 @@ $native = Get-AbsoluteExistingPath $NativeCodexPath Leaf
 $nodeExe = Get-AbsoluteExistingPath $NodePath Leaf
 $proxy = Get-AbsoluteExistingPath $ProxyPath Leaf
 $state = Get-AbsoluteExistingPath $StateDir Container
+$desktop = if ($DesktopPath) { Get-AbsoluteExistingPath $DesktopPath Leaf } else { $null }
+if ($desktop -and [IO.Path]::GetExtension($desktop) -ne '.exe') { throw 'Desktop must be an .exe file.' }
 if ([IO.Path]::GetExtension($native) -ne '.exe' -or [IO.Path]::GetExtension($nodeExe) -ne '.exe') { throw 'Native Codex and Node must be .exe files.' }
 if ($OutputDir -notmatch '^(?:[a-zA-Z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)') { throw 'OutputDir must be absolute.' }
 $destination = [IO.Path]::GetFullPath($OutputDir)
@@ -43,6 +46,7 @@ $exe = Join-Path $destination 'codex-desktop-shim.exe'
 & $compiler /nologo /target:winexe /optimize+ /reference:System.Web.Extensions.dll "/out:$exe" (Join-Path $PSScriptRoot 'desktop-shim.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Desktop shim compilation failed; the private build directory is retained for inspection.' }
 $config = [ordered]@{ version = 1; nativeCodexPath = $native; nodePath = $nodeExe; proxyPath = $proxy; stateDir = $state }
+if ($desktop) { $config.desktopPath = $desktop }
 $json = $config | ConvertTo-Json
 [IO.File]::WriteAllText((Join-Path $destination 'desktop-shim.private.json'), $json, (New-Object Text.UTF8Encoding($false)))
 Write-Output $exe
