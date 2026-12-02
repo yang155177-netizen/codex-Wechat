@@ -37,6 +37,9 @@ test('disposal during boot does not publish routes or tools afterward',async t=>
  const ctx={get:name=>services[name],on:()=>()=>{},effect:start=>{cleanup=start()}}
  t.after(async()=>{release();await cleanup?.();t.mock.restoreAll();syncBuiltinESMExports();await rm(dir,{recursive:true,force:true})})
  apply(ctx,{stateDir:dir,autoLogin:false,qrInCard:true,logLevel:'silent'})
- await paused;await cleanup();release();await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve))
+ await paused
+ let disposed=false;const stopping=Promise.resolve(cleanup()).then(()=>{disposed=true})
+ await new Promise(resolve=>setImmediate(resolve));assert.equal(disposed,false,'cleanup awaits the boot task before releasing its resources')
+ release();await stopping;await new Promise(resolve=>setImmediate(resolve))
  assert.equal(routes.length,0);assert.equal(tools.length,0)
 })

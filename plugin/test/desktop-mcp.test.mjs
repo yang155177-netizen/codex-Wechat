@@ -7,6 +7,7 @@ import {PassThrough} from 'node:stream';
 import {mkdtemp,writeFile,rm,symlink} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {PluginTransition} from '../host/plugin-transition.mjs';
 
 const meta=(thread='native-a',turn='turn-a',call='call-a')=>({threadId:thread,'x-codex-turn-metadata':JSON.stringify({thread_id:thread,turn_id:turn}),callId:call});
 async function fixture(t,options={}) {
@@ -23,6 +24,13 @@ async function fixture(t,options={}) {
 test('native aliases agree, reject malformed/conflicting aliases and no session/env fallback',()=>{
   assert.deepEqual(nativeCallIdentity(meta()),{threadId:'native-a',turnId:'turn-a',callId:'call-a'});
   for(const bad of [{}, {sessionId:'native-a'}, {...meta(),thread_id:'native-b'}, {...meta(),turnId:'fake'}, {...meta(),call:{id:'fake'}}, {...meta(),threadId:3}, {...meta(),'x-codex-turn-metadata':'bad'}]) assert.throws(()=>nativeCallIdentity(bad));
+});
+
+test('desktop MCP queues readiness only and preserves deduplication through replacement',{timeout:3000},async t=>{
+ const f=await fixture(t);f.host.pluginTransition=new PluginTransition();let entered;
+ const waiting=new Promise(r=>entered=r);f.host.waitPluginReady=signal=>{entered();return f.host.pluginTransition.wait(signal)};
+ const end=f.host.pluginTransition.begin(),pending=f.call();await waiting;assert.equal(f.calls.length,0);
+ await end();assert.equal((await pending).result.isError,false);await f.call();assert.equal(f.calls.length,1);
 });
 test('two chats route only from native metadata and require active bound turns',async t=>{
   const f=await fixture(t);

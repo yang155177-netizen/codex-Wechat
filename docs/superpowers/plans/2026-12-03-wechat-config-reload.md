@@ -25,30 +25,49 @@ See [design](../specs/2026-12-03-wechat-config-reload-design.md).
 Files: `plugin/host/context.mjs` or a focused new scope module; its tests;
 `plugin/vendor/dsh-wechat/lib/bridge.js`, `index.js`, and channel lifecycle tests.
 
-- [ ] Write failing tests for listener/effect ownership and scoped disposal.
-- [ ] Add tracked asynchronous activity for inbound, completion/follow, outgoing
+- [x] Write failing tests for listener/effect ownership and scoped disposal.
+- [x] Add tracked asynchronous activity for inbound, completion/follow, outgoing
   text/file queues, management and login. Do not use retained map size as busy.
-- [ ] Expose startup readiness and a quiesce/resume transition with a final idle
+- [x] Expose startup readiness and a quiesce/resume transition with a final idle
   recheck. Keep old listeners active until disposal is safe.
-- [ ] Test delayed delivery, approval arrivals, midbatch cursor preservation and
+- [x] Test delayed delivery, approval arrivals, midbatch cursor preservation and
   resumed polling after a failed quiesce attempt.
 
 ## 3. Reload coordinator
 
 Files: new focused reload module/tests; `plugin/host/main.mjs`; status output.
 
-- [ ] Watch the explicitly loaded config file with bounded reads and coalescing.
-- [ ] Validate first; separate restart-required host settings from WeChat changes.
-- [ ] Defer while busy, stop/drain/recheck, dispose/reapply scope, verify readiness.
-- [ ] Update custom media root in both host and plugin only at the safe boundary.
-- [ ] Report pending/error status without exposing secrets; preserve the prior
+- [x] Watch the explicitly loaded config file with bounded reads and coalescing.
+- [x] Validate first; separate restart-required host settings from WeChat changes.
+- [x] Defer while busy, stop/drain/recheck, dispose/reapply scope, verify readiness.
+- [x] Update custom media root in both host and plugin only at the safe boundary.
+- [x] Report pending/error status without exposing secrets; preserve the prior
   configuration on parse errors and recover startup failures where possible.
-- [ ] Cancel/await reload on shutdown; test repeated reload and resource cleanup.
+- [x] Cancel/await reload on shutdown; test repeated reload and resource cleanup.
 
 ## 4. Verify and document
 
-- [ ] Run host/upstream regressions and independent review of lifecycle races.
-- [ ] With the real bot idle, change a harmless setting and verify same host PID,
+- [x] Run host/upstream regressions and independent review of lifecycle races.
+- [x] With the real bot idle, change a harmless setting and verify same host PID,
   same backend/page, retained binding, and messages before/after; restore setting.
-- [ ] Update README/config documentation and upstream patch notice.
+- [x] Update README/config documentation and upstream patch notice.
 - [ ] Privacy-scan, commit and push; retain final full-parity/release audit gate.
+
+## Verified checkpoint — 2026-12-03
+
+- Host suite: **342 passed**. Vendored upstream suite: **259 passed**.
+- Independent review found and verified fixes for distinguishing configuration
+  generations, recovery after both replacement and rollback startup fail, and
+  preserving ingress while the desktop connection is unavailable.
+- Native notifications are buffered across the replacement; native approvals and
+  MCP calls wait abortably. The count/byte bound fails closed. Connection epochs
+  prevent replaying stale observations after reconnect. No action is replayed.
+- Actual bound bot: changed the progress option, then restored the exact original
+  config bytes. Both revisions became active. Host PID and private page address
+  stayed the same; the same native backend remained live; binding/follow hashes
+  stayed equal. WeChat status worked before the change; after restoration, a
+  natural-language status request reached Codex and its tool-backed reply arrived.
+- The authenticated local management page visibly shows the configuration state.
+  No credentials, private URLs, conversations or machine paths are stored here.
+- The normal bot remains in independent mode. This checkpoint does not finish
+  the overall shared-desktop deployment, package/release or full-parity audit.

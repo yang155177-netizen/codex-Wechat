@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { registerMcp } from '../host/mcp.mjs'
+import { PluginTransition } from '../host/plugin-transition.mjs'
 
 async function fixture(t) {
   let route
@@ -33,6 +34,14 @@ test('stateless initialize negotiates version and provisioning can list tools',a
   const listed=await (await post({jsonrpc:'2.0',id:2,method:'tools/list'},'session-pending')).json()
   assert.equal(listed.result.tools[0].name,'wechat_send_text');assert.equal(listed.result.tools[0].inputSchema.type,'object')
 })
+
+test('MCP waits for plugin readiness then invokes an action exactly once',{timeout:3000},async t=>{
+ const {host,post,calls}=await fixture(t);host.pluginTransition=new PluginTransition();host.waitPluginReady=signal=>host.pluginTransition.wait(signal);
+ const end=host.pluginTransition.begin();let entered;const waiting=new Promise(r=>entered=r),original=host.waitPluginReady;
+ host.waitPluginReady=signal=>{entered();return original(signal)};
+ const pending=post({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'wechat_send_text',arguments:{text:'one'}}});
+ await waiting;assert.equal(calls.length,0);await end();assert.equal((await(await pending).json()).result.isError,false);assert.equal(calls.length,1);
+});
 
 test('calls route exclusively through active URL alias',async t=>{
   const {post,calls}=await fixture(t)

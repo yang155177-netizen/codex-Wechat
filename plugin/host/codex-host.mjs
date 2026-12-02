@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, realpathSync, lstatSync } from 'node:fs'
 import path from 'node:path'
 import { ChildThreads } from './child-threads.mjs'
+import { PluginTransition } from './plugin-transition.mjs'
 import { formatApprovalPreview, selectApprovalDecision } from './approval-preview.mjs'
 import { windowsPatchGuidance, visibleUserText, visibleChatTitle } from './tool-guidance.mjs'
 
@@ -21,6 +22,8 @@ export class CodexHost {
     this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.toolSignals=new AsyncLocalStorage();this.models=[]
     this.pendingRequests=new Map();this.provisioning=new Map();this.resuming=new Map();this.retiredTurns=new Set();this.serial=0;this.closed=false
     this.available=!rpc.reconnecting;this.connectionEpoch=0
+    this.nativeRequests=new Map()
+    this.pluginTransition=new PluginTransition({onOverflow:()=>{void this.failBackend().catch(()=>{})}})
     this.children=new ChildThreads({interrupt:target=>this.shared?Promise.resolve():this.rpc.request('turn/interrupt',target)})
     this.approvalItems=new Map();this.sharedChoices=new Map()
     mkdirSync(stateDir,{recursive:true});this.statePath=path.join(stateDir,'host-sessions.json')
@@ -58,9 +61,9 @@ export class CodexHost {
       current:s=>this.shared?this.sharedPermission(s.id):this.saved[s.id]?.permission??this.defaultPermission,
       set:(s,name)=>{if(this.shared){if(!MODES.includes(name))throw Error('Invalid permission mode');return this.updateSharedSettings(s.id,{permissions:name==='workspace-write'?':workspace':name==='read-only'?':read-only':':danger-full-access',approvalPolicy:name==='danger-full-access'?'never':'on-request',approvalsReviewer:'user'})};if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
     ctx.set('hostApi',{
-      registerProject:({path:directory,title})=>this.registerWorkspace(directory,title),
+      registerProject:({path:directory,title})=>{this.requirePluginReady();return this.registerWorkspace(directory,title)},
       projects:()=>ctx.get('workspaceRegistry').list(),chats:cwd=>this.threadRows().filter(t=>!cwd||normalize(t.cwd)===normalize(cwd)),
-      history:id=>this.history(id),settings:()=>({model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
+      history:id=>this.history(id),settings:()=>({configuration:ctx.get('configReload')?.status,sharedDesktop:this.shared,model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
         desktopConcurrency:this.shared?(this.available?'已连接桌面共享后端；现有聊天保留桌面设置，文件回传需启用桌面微信工具。':'等待桌面共享连接；请通过共享启动入口打开桌面。断开期间不接收新任务，旧操作不会自动重发。'):'仅本组件页面与微信共享实时状态；恢复外部桌面聊天前须让原客户端空闲。'}),
       send:args=>this.sendFromWeb(args),stop:async id=>{const a=this.live.get(id);if(!a)throw Error('Unknown session');await a.cancel();return {ok:true}},
     })
@@ -96,6 +99,7 @@ export class CodexHost {
     }
   }
   async updateSharedSettings(id,patch){
+    this.requirePluginReady()
     this.requireConnection();const saved=this.saved[id],agent=this.live.get(id);if(!saved||!agent)throw Error('请先选择共享聊天');
     if(agent.active||agent.queue.length||agent.settingsUpdate||[...this.pendingRequests.values()].some(r=>r.agent===agent))throw Error('请先停止或等当前回合或设置修改完成再切换设置');
     const epoch=this.connectionEpoch,generation=this.rpc.generation,nativeId=saved.nativeId;
@@ -132,9 +136,21 @@ export class CodexHost {
     if(this.closed)throw Error('Host closed')
     if(!this.available)throw Error('桌面连接尚未就绪，请通过共享入口打开桌面并稍后重试；本次任务没有排队')
   }
+  isPluginBusy(){
+    return Boolean(this.pendingRequests.size||this.nativeRequests.size||this.provisioning.size||this.resuming.size||this.desktopProjects?.pending?.size||
+      [...this.live.values()].some(agent=>agent.active||agent.queue.length||agent.settingsUpdate))
+  }
+  beginPluginReload(){
+    this.requireConnection()
+    if(this.isPluginBusy())throw Error('Host busy; plugin replacement must wait')
+    return this.pluginTransition.begin()
+  }
+  waitPluginReady(signal){return this.pluginTransition.wait(signal)}
+  requirePluginReady(){if(this.pluginTransition.active||this.pluginTransition.error)throw Error('配置正在更新或不可用，请稍后重试；本次操作没有排队')}
   suspendShared(){
     if(this.closed)return
     this.available=false;this.connectionEpoch++;this.sharedChoices.clear()
+    for(const abort of this.nativeRequests.values())abort.abort()
     for(const request of this.pendingRequests.values())request.abort.abort()
     this.pendingRequests.clear();this.approvalItems.clear()
     for(const agent of this.live.values()){
@@ -276,12 +292,12 @@ export class CodexHost {
     agent.session={id,header:{id,cwd:s.cwd,createdAt:s.createdAt},deriveMessages:()=>agent.messages}
     agent.ctx={get:key=>key==='systemPrompt'?{section:section=>agent.sections.push(section)}:this.ctx.get(key),on:(...a)=>this.ctx.on(...a),effect:fn=>this.ctx.effect(fn)}
     agent.inbox={clear:()=>agent.queue.splice(0)}
-    agent.followup=input=>{this.requireConnection();if(this.live.get(id)!==agent)throw Error('聊天连接已更新，请重新选择聊天');if(agent.queue.length>=50)throw Error('消息队列已满');agent.queue.push(input);queueMicrotask(()=>this.pump(agent))}
+    agent.followup=input=>{this.requireConnection();this.requirePluginReady();if(this.live.get(id)!==agent)throw Error('聊天连接已更新，请重新选择聊天');if(agent.queue.length>=50)throw Error('消息队列已满');agent.queue.push(input);queueMicrotask(()=>this.pump(agent))}
     agent.whenIdle=()=>agent.active||agent.queue.length?new Promise(resolve=>agent.idleWaiters.push(resolve)):Promise.resolve()
     agent.cancel=async()=>{if(this.shared)this.requireConnection();agent.queue.length=0;if(agent.active){agent.active.cancelled=true;agent.active.abort.abort();if(agent.active.nativeId)await this.interruptRoot(s.nativeId,agent.active.nativeId)}for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort();}
     if(setup)await setup(agent.ctx,agent)
     this.live.set(id,agent)
-    return {agent,dispose:async()=>{if(this.shared){agent.queue.length=0;if(agent.active){agent.active.abort.abort();agent.active.abort=new AbortController()}return}await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
+    return {agent,dispose:async()=>{if(this.pluginTransition.active&&!this.closed)return;if(this.shared){agent.queue.length=0;if(agent.active){agent.active.abort.abort();agent.active.abort=new AbortController()}return}await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
   }
   async pump(agent){
     if(agent.active||!agent.queue.length||this.closed||!this.available)return
@@ -317,6 +333,7 @@ export class CodexHost {
   failBackend(){
     if(this.failing)return this.failing
     this.closed=true
+    this.pluginTransition.close();for(const abort of this.nativeRequests.values())abort.abort()
     this.failing=Promise.resolve().then(async()=>{
       try{
         for(const agent of this.live.values()){
@@ -351,6 +368,12 @@ export class CodexHost {
   }
   onEvent(event){
     if(this.shared&&event.method==='thread/settings/updated'){for(const [id,agent] of this.live)if(this.saved[id]?.nativeId===event.params?.threadId){agent.settingsRevision={};this.sharedChoices.set(id,event.params.threadSettings);agent.settingsUpdate?.observe(event.params.threadSettings)};return}
+    // Resolution is cancellation, not an observation to replay to a new plugin.
+    if(event.method==='serverRequest/resolved'){this.nativeRequests.get(event.params?.requestId)?.abort();this.pendingRequests.get(event.params?.requestId)?.abort.abort();return}
+    const epoch=this.connectionEpoch
+    return this.pluginTransition.dispatch(value=>{if(!this.closed&&this.connectionEpoch===epoch)return this.dispatchEvent(value)},event)
+  }
+  dispatchEvent(event){
     try{return Promise.resolve(this.handleEvent(event)).catch(async error=>{await this.failBackend();throw error})}
     catch(error){return this.failBackend().then(()=>{throw error})}
   }
@@ -429,6 +452,16 @@ export class CodexHost {
     return observed
   }
   async onRequest(method,p,id){
+    const abort=new AbortController(),epoch=this.connectionEpoch
+    this.nativeRequests.set(id,abort)
+    try{
+      if(this.pluginTransition.active)await this.waitPluginReady(abort.signal)
+      if(abort.signal.aborted||epoch!==this.connectionEpoch)return undefined
+      return await this.onReadyRequest(method,p,id)
+    }catch(error){if(abort.signal.aborted)return undefined;throw error}
+    finally{if(this.nativeRequests.get(id)===abort)this.nativeRequests.delete(id)}
+  }
+  async onReadyRequest(method,p,id){
     if(this.closed)throw Error('Host closed')
     const epoch=this.connectionEpoch
     const direct=[...this.live.values()].find(a=>this.saved[a.id].nativeId===p.threadId)
@@ -495,6 +528,7 @@ export class CodexHost {
     return this.toolSignals.run(signal,()=>this.initiator.run(agent,()=>tool.execute(args)))
   }
   async sendFromWeb({sessionId,cwd,text}){
+    this.requirePluginReady()
     if(typeof text!=='string'||!text.trim()||text.length>16000)throw Error('请输入有效消息')
     const handle=sessionId?(this.live.has(sessionId)?{agent:this.live.get(sessionId)}:await this.resume({resumeSessionId:sessionId})):
       await this.create({meta:{cwd},agentOptions:{provider:'codex',model:this.defaultModel??'default'}})
@@ -503,6 +537,7 @@ export class CodexHost {
   }
   async close(){
     this.closed=true
+    this.pluginTransition.close();for(const abort of this.nativeRequests.values())abort.abort()
     for(const agent of this.live.values()){if(this.shared)this.detach(agent);else{await agent.cancel().catch(()=>{});this.end(agent,{kind:'aborted'})}}
     await this.rpc.close()
   }

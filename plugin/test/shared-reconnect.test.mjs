@@ -33,6 +33,12 @@ async function fixture(t,{online=true}={}){
   await host.start();return {host,rpc,calls,ctx}
 }
 
+test('replacement never replays observations from a disconnected generation',async t=>{
+  const {host,rpc}=await fixture(t);const {agent}=await host.resume({resumeSessionId:'native'});
+  const end=host.beginPluginReload();await rpc.emit('turn/started',{threadId:'native',turn:{id:'obsolete'}});
+  await rpc.drop();await rpc.connect();await end();assert.equal(agent.active,null);
+});
+
 test('desktop can start offline and reject work until the same service connects',async t=>{
   const {host,rpc,ctx,calls}=await fixture(t,{online:false})
   assert.equal(host.closed,false)

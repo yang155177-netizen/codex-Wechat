@@ -274,6 +274,52 @@ export class WechatBridge {
 
   }
 
+  #activeWork = new Set()
+
+  /** Track complete async lifetimes, including the final save after a send. */
+  #work(task) {
+    let finish
+    const marker = new Promise(resolve => { finish = resolve })
+    this.#activeWork.add(marker)
+    const run = async () => {
+      try { return await task() }
+      finally { this.#activeWork.delete(marker); finish() }
+    }
+    return run()
+  }
+
+  isBusy() {
+    return this.#activeWork.size > 0 || this.#pending.size > 0 ||
+      [...this.#runningTurn.keys()].some(id => this.watchesInteraction(id))
+  }
+
+  async drain() {
+    while (this.#activeWork.size) await Promise.all([...this.#activeWork])
+  }
+
+  /** Reattach followed sessions so their native event subscriptions survive reload. */
+  async restoreFollowing() {
+    for (const [key, enabled] of Object.entries(this.store.state.follow ?? {})) {
+      const sessionId = this.store.sessionFor(key)
+      if (!enabled || !sessionId || this.isArchived(sessionId)) continue
+      const registry = this.agents
+      if (!registry) throw new Error('dsh-wechat: agents service unavailable while restoring follow')
+      const live = registry.get(sessionId)
+      if (live) {
+        this.#registerChannelPrompt(live.ctx)
+        this.#chatOf.set(sessionId, key)
+        continue
+      }
+      const presetId = await this.resolveAgentPreset()
+      const handle = await registry.resume({
+        resumeSessionId: sessionId,
+        ...(this.#agentOptions(key) ? { agentOptions: this.#agentOptions(key) } : {}),
+        setup: async agentCtx => { await this.#mountPreset(agentCtx, presetId) },
+      })
+      this.#track(handle, key)
+    }
+  }
+
   #clients
 
   /** sessionId → AgentHandle for agents this bridge created. */
@@ -451,7 +497,7 @@ export class WechatBridge {
    */
   #enqueueSend(key, task) {
     const previous = this.#sends.get(key) ?? Promise.resolve()
-    const next = previous.then(task, task)
+    const next = this.#work(() => previous.then(task, task))
     this.#sends.set(
       key,
       next.catch(() => {}),
@@ -462,7 +508,7 @@ export class WechatBridge {
   /** Serialize work per conversation. */
   #chain(key, task) {
     const previous = this.#chains.get(key) ?? Promise.resolve()
-    const next = previous.then(task, task)
+    const next = this.#work(() => previous.then(task, task))
     this.#chains.set(
       key,
       next.catch(() => {}),
@@ -485,7 +531,11 @@ export class WechatBridge {
    * @param {string|null} [botId] - bot that received it (the channel knows its own id).
    * @returns {Promise<void>}
    */
-  async handleInbound(message, botId = null) {
+  handleInbound(message, botId = null) {
+    return this.#work(() => this.#handleInbound(message, botId))
+  }
+
+  async #handleInbound(message, botId) {
     const userId = message?.from_user_id
     if (!userId) return
     if (message.message_type === 2) return // our own bot echo
@@ -1194,7 +1244,8 @@ export class WechatBridge {
     if (!queue || queue.length === 0) {
       // A turn nobody from WeChat asked for: deliver it only if this chat follows
       // the session (/listen). Fire and forget — it must not block the event path.
-      void this.#followTurn(sessionId, event)
+      void this.#work(() => this.#followTurn(sessionId, event)).catch(error =>
+        this.logger.warn?.('follow handling failed:', error?.message ?? error))
       return
     }
     const pending = queue[0]
@@ -1268,7 +1319,7 @@ export class WechatBridge {
         this.logger.debug?.(`turn/end for turn ${endedTurn} has no queued WeChat message; ignoring`)
         return
       }
-      this.#finishTurn(sessionId, event, session, owner).catch((error) =>
+      this.#work(() => this.#finishTurn(sessionId, event, session, owner)).catch((error) =>
         this.logger.error?.('failed to deliver turn result:', error?.message ?? error),
       )
     }

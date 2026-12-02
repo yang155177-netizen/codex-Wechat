@@ -3,6 +3,7 @@ export function createContext(initial = {}) {
   const services = new Map(Object.entries(initial));
   const listeners = new Map();
   const injections = new Set();
+  const serviceWatchers = new Set();
   const effects = [];
   let disposed = false;
   let disposing;
@@ -12,7 +13,13 @@ export function createContext(initial = {}) {
       if (disposed) throw new Error('Context disposed');
       services.set(name, value);
       for (const injection of [...injections]) injection();
+      for (const watcher of [...serviceWatchers]) watcher();
       return value;
+    },
+    watchServices(callback) {
+      if (disposed) throw new Error('Context disposed');
+      serviceWatchers.add(callback);
+      return () => serviceWatchers.delete(callback);
     },
     on(name, callback, options = {}) {
       if (disposed) throw new Error('Context disposed');
@@ -65,7 +72,7 @@ export function createContext(initial = {}) {
     dispose() {
       if (disposing) return disposing;
       disposed = true;
-      injections.clear(); listeners.clear();
+      injections.clear(); listeners.clear(); serviceWatchers.clear();
       disposing = (async () => {
         const errors = [];
         for (const record of effects.slice().reverse()) {

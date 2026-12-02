@@ -20,6 +20,39 @@ async function setup(t,{status='idle',turns=[],subscribe}={}) {
 }
 const tick=()=>new Promise(r=>setImmediate(r))
 
+test('plugin replacement freezes native state, keeps handles and delivers observations to new listeners',async t=>{
+ const {host,ctx,rpc}=await setup(t),handle=await host.resume({resumeSessionId:'old1'}),seen=[];
+ const end=host.beginPluginReload();await handle.dispose();assert.equal(host.live.get('old1'),handle.agent);
+ await rpc.emit('turn/started',{threadId:'old1',turn:{id:'during-swap'}});
+ await rpc.emit('item/completed',{threadId:'old1',turnId:'during-swap',item:{id:'msg',type:'agentMessage',text:'preserved'}});
+ assert.equal(handle.agent.active,null);assert.equal(handle.agent.messages.length,0);
+ ctx.on('session/event',(_session,event)=>seen.push(event.type));
+ assert.throws(()=>ctx.get('hostApi').registerProject({path:'/project'}),/配置/);
+ await assert.rejects(host.sendFromWeb({sessionId:'old1',text:'blocked'}),/配置/);
+ await rpc.emit('thread/settings/updated',{threadId:'old1',threadSettings:{approvalPolicy:'never'}});
+ assert.equal(host.sharedChoices.get('old1').approvalPolicy,'never');
+ await end();assert.equal(handle.agent.active.nativeId,'during-swap');assert.deepEqual(seen,['turn/start','assistant/message']);
+ assert.equal(ctx.get('hostApi').settings().sharedDesktop,true);
+ ctx.set('configReload',{status:{phase:'idle'}});assert.deepEqual(ctx.get('hostApi').settings().configuration,{phase:'idle'});
+ assert.throws(()=>host.beginPluginReload(),/busy/);
+});
+
+test('resolved native requests waiting on replacement never reach a new approval handler',async t=>{
+ const {host,ctx,rpc}=await setup(t);await host.resume({resumeSessionId:'old1'});
+ const end=host.beginPluginReload();let asked=0;ctx.on('user-questions/request',()=>{asked++;return {answers:[]}});
+ const pending=rpc.ask('item/tool/requestUserInput',{threadId:'old1',turnId:'during-swap',questions:[]},'waiting');
+ await rpc.emit('serverRequest/resolved',{requestId:'waiting'});await end();await pending;
+ assert.equal(asked,0);assert.equal(host.live.get('old1').active,null);
+});
+
+test('busy detection covers provisioning, resumes, project registration and settings',async t=>{
+ const {host}=await setup(t);const {agent}=await host.resume({resumeSessionId:'old1'});
+ for(const map of [host.provisioning,host.resuming,host.pendingRequests]){map.set('pending',{});assert.equal(host.isPluginBusy(),true);map.clear()}
+ host.desktopProjects={pending:new Map([['pending',{}]])};assert.equal(host.isPluginBusy(),true);host.desktopProjects.pending.clear();
+ agent.settingsUpdate={cancel(){}};assert.equal(host.isPluginBusy(),true);delete agent.settingsUpdate;
+ assert.equal(host.isPluginBusy(),false);
+});
+
 test('shared workspace entry points await desktop registration, never write a private substitute',async t=>{
  const {host,ctx}=await setup(t);const calls=[];const project={path:'/project',title:'Desktop',nativeProjectId:'project1'};
  host.catalog.registerWorkspace=()=>{throw Error('Local substitute forbidden')};

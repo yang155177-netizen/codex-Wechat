@@ -31,7 +31,7 @@ import { createLogger } from './log.js'
 import { QrState } from './qrstate.js'
 import { WechatStore } from './store.js'
 import { installedVersion } from './version.js'
-import { createWechatTools, registerTools } from './tools.js'
+import { createWechatTools } from './tools.js'
 import { normalizeAnswer, splitText } from './render.js'
 
 /** Cordis plugin name. */
@@ -47,9 +47,10 @@ export const inject = ['agents', 'sessions']
  * Plugin entry point.
  * @param {object} ctx - cordis context.
  * @param {unknown} rawConfig - the plugin row's `config` value.
- * @returns {void}
+ * @param {{startPaused?: boolean}} [runtime] - host transition fence; never persisted.
+ * @returns {{ready: Promise<void>, isBusy: Function, quiesce: Function, resumeIngress: Function}}
  */
-export function apply(ctx, rawConfig) {
+export function apply(ctx, rawConfig, { startPaused = false } = {}) {
   let config
   try {
     config = normalizeConfig(rawConfig)
@@ -60,12 +61,68 @@ export function apply(ctx, rawConfig) {
     fallback.error?.(`using defaults instead: ${JSON.stringify(defaultConfig())}`)
     config = defaultConfig()
   }
-  if (config.enabled === false) return
+  if (config.enabled === false) return { ready: Promise.resolve(), isBusy: () => false, quiesce: async () => true, resumeIngress: async () => {} }
 
   const logger = createLogger(config.logLevel)
   const store = new WechatStore({ config, logger })
   const cleanups = []
   let stopped = false
+  let fenced = startPaused
+  let booting = true
+  const managementWork = new Set()
+  let activeInteractions = 0
+  let restartChannels = () => {}
+  let automaticLoginStarted = false
+  let resolveReady, rejectReady
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
+  // Cordis historically ignored apply's return value. Still expose failures to new hosts.
+  void ready.catch(() => {})
+  const interact = async (task) => {
+    activeInteractions++
+    try { return await task() } finally { activeInteractions-- }
+  }
+  const manage = handler => async (request, response) => {
+    const mutating = !['GET', 'HEAD'].includes(request.method ?? 'GET')
+    if (!mutating) return handler(request, response)
+    if (fenced || stopped) {
+      response.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' })
+      response.end(JSON.stringify({ ok: false, reason: 'configuration-reloading' }))
+      return
+    }
+    let finish
+    const marker = new Promise(resolve => { finish = resolve })
+    managementWork.add(marker)
+    try { return await handler(request, response) }
+    finally { managementWork.delete(marker); finish() }
+  }
+  const isBusy = () => booting || managementWork.size > 0 || activeInteractions > 0 || Boolean(loginTask) || Boolean(bridge?.isBusy())
+  const resumeIngress = async () => {
+    if (stopped) return
+    fenced = false
+    restartChannels()
+  }
+  const lifecycle = {
+    ready, isBusy, resumeIngress,
+    async quiesce(isHostBusy = () => false) {
+      if (stopped || isBusy() || isHostBusy()) return false
+      fenced = true
+      try {
+        const running = [...channels.values()]
+        channels.clear()
+        await Promise.all(running.map(channel => channel.stop()))
+        // A turn/approval may have arrived while stop awaited the last poll handler.
+        // Resume immediately instead of waiting on work that needs a WeChat reply.
+        if (isBusy() || isHostBusy()) { await resumeIngress(); return false }
+        await bridge?.drain()
+        await store.flush()
+        if (isBusy() || isHostBusy()) { await resumeIngress(); return false }
+        return true
+      } catch (error) {
+        await resumeIngress()
+        throw error
+      }
+    },
+  }
 
   /** @type {WechatBridge|undefined} */
   let bridge
@@ -107,11 +164,11 @@ export function apply(ctx, rawConfig) {
   ctx.on('session/event', (session, event) => {
     bridge?.onSessionEvent(session, event)
   })
-  ctx.on('approval/request', (request, next) => interactions.handleApproval(request, next), {
+  ctx.on('approval/request', (request, next) => interact(() => interactions.handleApproval(request, next)), {
     global: true,
     prepend: true,
   })
-  ctx.on('user-questions/request', (request, next) => interactions.handleQuestions(request, next), {
+  ctx.on('user-questions/request', (request, next) => interact(() => interactions.handleQuestions(request, next)), {
     global: true,
     prepend: true,
   })
@@ -219,7 +276,7 @@ export function apply(ctx, rawConfig) {
           const disposeRoute = webServer.register({
             kind: 'prefix',
             path: base,
-            handler: async (request, response) => {
+            handler: manage(async (request, response) => {
               // Trust fence first: nothing below reads or writes private state until this passes.
               const refused = trustRejection(request)
               if (refused !== undefined) {
@@ -402,12 +459,12 @@ export function apply(ctx, rawConfig) {
               }
               response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' })
               response.end('dsh-wechat: 没有这个地址')
-            },
+            }),
           })
           if (config.media.serveInbound) cardMediaUrl = mediaUrl
           if (typeof disposeRoute === 'function') cleanups.push(disposeRoute)
         } catch (error) {
-          logger.warn?.('could not register the settings API:', error?.message ?? error)
+          throw error
         }
       }
       qrState.status = () => ({
@@ -434,6 +491,7 @@ export function apply(ctx, rawConfig) {
      * @returns {WechatChannel} the channel.
      */
     function startBot(botId) {
+      if (stopped || fenced) return
       const existing = channels.get(botId)
       if (existing) return existing
       const next = new WechatChannel({
@@ -456,6 +514,7 @@ export function apply(ctx, rawConfig) {
      * @returns {Promise<object|null>} the stored credential.
      */
     async function startLogin() {
+      if (stopped || fenced) return null
       if (loginTask) return loginTask
       loginTask = (async () => {
         // One controller per attempt: a timeout must not poison the next "add" click, and an
@@ -527,45 +586,64 @@ export function apply(ctx, rawConfig) {
     // late is fine, and it keeps minimal profiles loadable.
     const registerToolSet = () => {
       if (stopped) return
-      const dispose = registerTools(
-        service(ctx, 'tools'),
-        createWechatTools({ ctx, bridge, logger: logger.child('tools') }),
-        logger.child('tools'),
-      )
-      cleanups.push(dispose)
+      const tools = service(ctx, 'tools')
+      if (!tools?.register) return
+      for (const definition of createWechatTools({ ctx, bridge, logger: logger.child('tools') })) {
+        const dispose = tools.register(definition)
+        if (typeof dispose === 'function') cleanups.push(dispose)
+      }
     }
     if (service(ctx, 'tools')) registerToolSet()
     else if (typeof ctx.inject === 'function') {
       try {
         ctx.inject(['tools'], () => registerToolSet())
       } catch (error) {
-        logger.warn?.('could not wait for the tools service:', error?.message ?? error)
+        throw error
       }
     }
 
+    await bridge.restoreFollowing()
+    if (stopped) return
+    // Buffered desktop events may deliver before polling resumes. Every bot needs
+    // its own authenticated transport even while the ingress fence remains closed.
+    for (const id of store.botIds) bridge.updateClient(id, createClient(store.credentialsFor(id)))
+    restartChannels = () => {
+      if (stopped || fenced) return
+      for (const id of store.botIds) startBot(id)
+      if (!automaticLoginStarted && store.botIds.length === 0 && config.autoLogin) {
+        automaticLoginStarted = true
+        void startLogin()
+      }
+    }
     const bound = store.botIds
-    for (const botId of bound) startBot(botId)
-    if (bound.length === 0 && config.autoLogin) void startLogin()
+    restartChannels()
     logger.info?.(
       `ready: bots=${bound.length > 0 ? bound.join(', ') : '(未登录)'} stateDir=${store.paths.root} access=${config.accessPolicy} progress=${config.progress}`,
     )
   }
 
   ctx.effect(() => {
-    boot().catch((error) => {
+    const bootTask = boot().then(() => {
+      booting = false
+      if (stopped) throw new Error('WeChat plugin disposed during startup')
+      resolveReady()
+    }).catch((error) => {
+      booting = false
+      rejectReady(error)
       logger.error?.('failed to start the WeChat channel:', error?.message ?? error)
     })
     return () => {
       stopped = true
-      for (const cleanup of cleanups.splice(0).reverse()) {
-        try {
-          cleanup()
-        } catch (error) {
-          logger.debug?.('cleanup failed:', error?.message ?? error)
-        }
-      }
       interactions.dispose()
       const stopping = (async () => {
+        await bootTask
+        for (const cleanup of cleanups.splice(0).reverse()) {
+          try {
+            await cleanup()
+          } catch (error) {
+            logger.debug?.('cleanup failed:', error?.message ?? error)
+          }
+        }
         for (const controller of loginControllers) controller.abort(new Error('plugin unloaded'))
         for (const [botId, running] of channels) {
           try {
@@ -575,6 +653,9 @@ export function apply(ctx, rawConfig) {
           }
         }
         channels.clear()
+        await loginTask
+        await Promise.all([...managementWork])
+        await bridge?.drain()
         try {
           await bridge?.disposeAll()
         } catch (error) {
@@ -591,6 +672,7 @@ export function apply(ctx, rawConfig) {
       return stopping
     }
   })
+  return lifecycle
 }
 
 export default { name, inject, apply }

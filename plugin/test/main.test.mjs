@@ -7,6 +7,91 @@ import http from 'node:http'
 import { createApplication, resolveConfig, acquireLock } from '../host/main.mjs'
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
+test('configuration reload preserves host and waits for tasks before replacing plugin and media root',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json'),events=[];
+  const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
+  const applyWechat=(ctx,options)=>{
+    events.push('start:'+options.progress);ctx.effect(()=>()=>{events.push('stop:'+options.progress)});
+    return {ready:Promise.resolve(),isBusy:()=>false,quiesce:async busy=>!busy(),resumeIngress:async()=>{events.push('resume')}};
+  };
+  const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,applyWechat,reloadIntervalMs:60000});t.after(()=>app.close());
+  await app.reload.check();const origin=app.web.origin;
+  const agent={active:{},queue:[]};app.host.live.set('busy',agent);
+  const next={...initial,wechat:{progress:'off',media:{dir:path.join(f.base,'media')}}};fs.writeFileSync(file,JSON.stringify(next));
+  await app.reload.check();assert.equal(app.reload.status.state,'pending');assert.deepEqual(events,['start:brief']);
+  app.host.live.delete('busy');await app.reload.check();
+  assert.deepEqual(events,['start:brief','stop:brief','start:off','resume']);assert.equal(app.config.wechat.progress,'off');
+  assert.equal(app.host.mediaDir,next.wechat.media.dir);assert.equal(app.web.origin,origin);assert.equal(f.closeCount,0);
+  const settings=JSON.parse((await call(app,'/api/settings',{headers:{Authorization:'Bearer '+app.web.token}})).text);
+  assert.equal(settings.configuration.revision,1);
+  await app.close();assert.equal(f.closeCount,1);assert.equal(events.at(-1),'stop:off');
+});
+test('failed plugin replacement restores previous settings and invalid file never disposes active plugin',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json'),events=[];
+  const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
+  const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,reloadIntervalMs:60000,
+    applyWechat:(ctx,options)=>{events.push(options.progress);ctx.effect(()=>()=>events.push('disposed:'+options.progress));return {
+      ready:options.progress==='off'?Promise.reject(Error('fixture failure')):Promise.resolve(),isBusy:()=>false,quiesce:async()=>true,resumeIngress:async()=>{},
+    }}});t.after(()=>app.close());await app.reload.check();
+  fs.writeFileSync(file,'{broken');await app.reload.check();assert.equal(app.reload.status.state,'invalid');assert.deepEqual(events,['brief']);
+  fs.writeFileSync(file,JSON.stringify({...initial,wechat:{progress:'off'}}));await app.reload.check();
+  assert.equal(app.reload.status.state,'failed');assert.equal(app.config.wechat.progress,'brief');assert.deepEqual(events,['brief','disposed:brief','off','disposed:off','brief']);
+  await app.reload.check();assert.equal(events.length,5);assert.equal(f.closeCount,0);
+});
+test('real plugin can be repeatedly enabled and disabled without restarting backend or leaking registrations',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json');fs.writeFileSync(file,JSON.stringify(f.config));
+  const app=await createApplication(f.config,{rpc:f.rpc,catalog:f.catalog,configFile:file,reloadIntervalMs:60000});t.after(()=>app.close());
+  await app.reload.check();const tools=app.host.tools.size,headers={Authorization:'Bearer '+app.web.token};
+  for(let i=0;i<3;i++){
+    fs.writeFileSync(file,JSON.stringify({...f.config,wechat:{progress:'off',autoLogin:false,logLevel:'silent'}}));await app.reload.check();
+    assert.equal(app.reload.status.state,'idle');assert.equal(app.host.tools.has('wechat_chat_info'),true);
+    assert.equal((await call(app,'/dsh-wechat/api/status',{headers})).status,200);
+    fs.writeFileSync(file,JSON.stringify(f.config));await app.reload.check();
+    assert.equal(app.reload.status.state,'idle');assert.equal(app.host.tools.size,tools);
+    assert.equal((await call(app,'/dsh-wechat/api/status',{headers})).status,404);
+  }
+  assert.equal(app.reload.status.revision,6);assert.equal(f.closeCount,0);
+});
+test('CLI no-WeChat override remains enforced after config edits',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json');fs.writeFileSync(file,JSON.stringify({...f.config,wechat:{autoLogin:true}}));
+  const app=await createApplication(f.config,{rpc:f.rpc,catalog:f.catalog,configFile:file,forceNoWechat:true,reloadIntervalMs:60000});t.after(()=>app.close());
+  await app.reload.check();assert.equal(app.config.wechat,false);assert.equal(app.host.tools.has('wechat_chat_info'),false);assert.equal(app.reload.status.state,'idle');
+});
+test('saving original configuration recovers when replacement and rollback both failed',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json');let fail=false,live=0;
+  const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
+  const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,reloadIntervalMs:60000,
+    applyWechat:ctx=>{const failed=fail;ctx.effect(()=>{if(!failed)live++;return ()=>{if(!failed)live--}});return {
+      ready:failed?Promise.reject(Error('temporary fixture fault')):Promise.resolve(),isBusy:()=>false,quiesce:async()=>true,resumeIngress:async()=>{},
+    }}});t.after(()=>app.close());await app.reload.check();fail=true;
+  fs.writeFileSync(file,JSON.stringify({...initial,wechat:{progress:'off'}}));await app.reload.check();
+  assert.equal(app.reload.status.state,'failed');assert.equal(app.reload.status.activeAvailable,false);assert.equal(live,0);
+  fail=false;fs.writeFileSync(file,JSON.stringify(initial));await app.reload.check();
+  assert.equal(app.reload.status.state,'idle');assert.equal(app.reload.status.activeAvailable,true);assert.equal(live,1);
+});
+test('shutdown awaits replacement startup and does not restart ingress afterwards',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json'),events=[];let release,entered;
+  const ready=new Promise(r=>{release=r}),started=new Promise(r=>{entered=r});
+  const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
+  const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,reloadIntervalMs:60000,
+    applyWechat:(ctx,options)=>{ctx.effect(()=>()=>events.push('dispose:'+options.progress));if(options.progress==='off')entered();return {
+      ready:options.progress==='off'?ready:Promise.resolve(),isBusy:()=>false,quiesce:async()=>true,resumeIngress:async()=>events.push('resume'),
+    }}});t.after(()=>app.close());await app.reload.check();
+  fs.writeFileSync(file,JSON.stringify({...initial,wechat:{progress:'off'}}));const check=app.reload.check();await started;
+  let closed=false;const closing=app.close().then(()=>{closed=true});await tick();assert.equal(closed,false);
+  release();await Promise.all([check,closing]);assert.equal(closed,true);assert.equal(app.reload.status.state,'stopped');
+  assert.deepEqual(events,['dispose:brief','dispose:off']);assert.equal(f.closeCount,1);
+});
+test('offline backend defers reload without pausing the working WeChat ingress',async t=>{
+  const f=fixture(t),file=path.join(f.base,'config.json');let paused=false;
+  const initial={...f.config,wechat:{progress:'brief'}};fs.writeFileSync(file,JSON.stringify(initial));
+  const app=await createApplication(initial,{rpc:f.rpc,catalog:f.catalog,configFile:file,reloadIntervalMs:60000,
+    applyWechat:()=>({ready:Promise.resolve(),isBusy:()=>false,quiesce:async()=>{paused=true;return true},resumeIngress:async()=>{paused=false}})});
+  t.after(()=>app.close());await app.reload.check();app.host.available=false;
+  fs.writeFileSync(file,JSON.stringify({...initial,wechat:{progress:'off'}}));await app.reload.check();
+  assert.equal(paused,false);assert.equal(app.reload.status.state,'pending');
+  app.host.available=true;await app.reload.check();assert.equal(app.reload.status.state,'idle');assert.equal(paused,false);
+});
 test('host validates WeChat settings before plugin fallback can select unrelated state',()=>{
   assert.throws(()=>resolveConfig({wechat:{progress:'not-a-mode'}}),/progress/)
   assert.throws(()=>resolveConfig({wechat:[]}),/微信/)

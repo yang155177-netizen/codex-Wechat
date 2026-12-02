@@ -81,6 +81,14 @@ export function registerDesktopMcp(ctx,host,_web,{maxCalls=256}={}){
       }
       if(typeof request.id!=='string'&&!Number.isSafeInteger(request.id)){error(400,null,-32600,'Invalid request id');return;}
       id=request.id;const {method,params={}}=request;
+      // Keep native identity and deduplication checks after readiness. Only
+      // observations are replayed by the host; each action executes at most once.
+      while(host.pluginTransition?.active){
+        const abort=new AbortController(),cancel=()=>abort.abort();res.once('close',cancel);
+        try{if(res.destroyed)abort.abort();await host.waitPluginReady(abort.signal);}
+        finally{res.off('close',cancel);}
+      }
+      if(!active||host.closed||res.destroyed)throw Error('Bridge closed');
       const reply=result=>{const body={jsonrpc:'2.0',id,result};if(Buffer.byteLength(JSON.stringify(body))>MAX_RESULT)error(200,id,-32603,'Result exceeds size limit');else send(200,body);};
       if(!active)throw Error('Bridge closed');
       if(method==='initialize'){reply({protocolVersion:MCP_VERSIONS.includes(params.protocolVersion)?params.protocolVersion:MCP_VERSIONS.at(-1),capabilities:{tools:{listChanged:false}},serverInfo:{name:'codex-wechat-desktop',version:'0.6.0'}});return;}

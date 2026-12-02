@@ -2,8 +2,9 @@ import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { setTimeout as delay } from 'node:timers/promises'
 import { createContext } from './context.mjs'
+import { createPluginScope } from './plugin-scope.mjs'
+import { ConfigReload, readConfigFile } from './config-reload.mjs'
 import { createWebHost } from './web.mjs'
 import { CodexRpc } from './rpc.mjs'
 import { DesktopConnection } from './desktop-connection.mjs'
@@ -56,22 +57,32 @@ export function acquireLock(stateDir){
 }
 
 export async function createApplication(input={},dependencies={}){
-  const config=resolveConfig(input)
+  let config=resolveConfig(input)
   protectStateDirectory(config.stateDir)
   if(config.wechat?.media?.dir)protectStateDirectory(config.mediaDir)
   const release=acquireLock(config.stateDir)
   const ctx=createContext(),web=createWebHost(ctx,{port:config.port})
-  let host,unregister,unregisterDesktop,closing
+  let host,unregister,unregisterDesktop,closing,reload,pluginScope,plugin,pluginHealthy=false
   const runtimeFile=path.join(config.stateDir,'runtime.json')
   const close=()=>closing??=(async()=>{
-    try{await host?.close()}finally{
-      try{await ctx.dispose()}finally{
+    try{await reload?.close();await host?.close()}finally{
+      try{try{await pluginScope?.dispose()}finally{await ctx.dispose()}}finally{
         unregister?.();unregisterDesktop?.();await web.close()
         try{if(JSON.parse(readFileSync(runtimeFile,'utf8')).pid===process.pid)unlinkSync(runtimeFile)}catch{}
         release()
       }
     }
   })()
+  const mount=async(next,startPaused=false)=>{
+    if(next.wechat===false||next.wechat.enabled===false){pluginScope=null;plugin=null;pluginHealthy=true;return}
+    const scope=createPluginScope(ctx)
+    try{
+      const lifecycle=(dependencies.applyWechat??apply)(scope,next.wechat,{startPaused})
+      if(!lifecycle?.ready||typeof lifecycle.quiesce!=='function')throw Error('微信插件缺少生命周期接口')
+      await lifecycle.ready
+      pluginScope=scope;plugin=lifecycle;pluginHealthy=true
+    }catch(error){await scope.dispose().catch(()=>{});throw error}
+  }
   try{
     const catalog=dependencies.catalog??new CodexCatalog({codexHome:config.codexHome,stateDir:config.stateDir})
     for(const project of config.projects??[])catalog.registerWorkspace(project.path,project.title)
@@ -98,14 +109,40 @@ export async function createApplication(input={},dependencies={}){
         const result=await ctx.waterfall('user-questions/request',request,()=>web.interaction({...request,kind:'question'}))
         return JSON.stringify(result)
       }})
-    if(config.wechat!==false&&config.wechat?.enabled!==false){
-      apply(ctx,config.wechat)
-      const deadline=Date.now()+10000
-      while(!host.tools.has('wechat_chat_info')){if(Date.now()>deadline)throw Error('微信插件启动失败');await delay(25)}
-    }
     await host.start()
+    await mount(config)
+    if(dependencies.configFile){
+      reload=new ConfigReload({file:dependencies.configFile,current:config,intervalMs:dependencies.reloadIntervalMs??1000,
+        isAvailable:()=>pluginHealthy,
+        normalize:value=>resolveConfig(dependencies.forceNoWechat?{...value,wechat:false}:value),
+        apply:async(next,{signal,stillCurrent})=>{
+          const busy=()=>host.closed||!host.available||host.isPluginBusy()||Boolean(plugin?.isBusy())
+          if(signal.aborted||busy())return false
+          if(plugin&&!await plugin.quiesce(()=>host.isPluginBusy()))return false
+          // Revalidate after stopping ingress; a newer file or native turn wins.
+          if(!await stillCurrent()||signal.aborted||busy()){await plugin?.resumeIngress();return false}
+          try{if(next.wechat?.media?.dir)protectStateDirectory(next.mediaDir)}catch(error){await plugin?.resumeIngress();throw error}
+          const previous=config,oldScope=pluginScope
+          let end
+          try{end=host.beginPluginReload()}catch(error){await plugin?.resumeIngress();if(host.closed||!host.available||host.isPluginBusy())return false;throw error}
+          try{
+            pluginHealthy=false;await oldScope?.dispose();pluginScope=null;plugin=null
+            if(signal.aborted)return false
+            host.mediaDir=next.mediaDir
+            try{await mount(next,true);config=next}
+            catch(error){
+              host.mediaDir=previous.mediaDir
+              if(!signal.aborted)await mount(previous,true)
+              throw error
+            }
+            return true
+          }finally{try{await end()}finally{if(!signal.aborted)await plugin?.resumeIngress()}}
+        },
+      })
+      ctx.set('configReload',reload);reload.start()
+    }
     writeFileSync(runtimeFile,JSON.stringify({pid:process.pid,origin:web.origin,url:web.url,version:VERSION}),{mode:0o600})
-    return {ctx,web,host,config,close}
+    return {ctx,web,host,get config(){return config},reload,close}
   }catch(error){await close().catch(()=>{});throw error}
 }
 
@@ -118,7 +155,8 @@ async function main(){
     else throw Error('用法：node host/main.mjs [--config 完整配置路径] [--no-wechat] [--check]')
   }
   const defaultFile=path.join(defaultStateDir(),'config.json')
-  const input=file||existsSync(defaultFile)?JSON.parse(readFileSync(file??defaultFile,'utf8')):{}
+  const configFile=file??defaultFile
+  const input=file||existsSync(defaultFile)?JSON.parse(await readConfigFile(configFile)):{}
   if(noWechat||check)input.wechat=false
   if(!check){
     const config=resolveConfig(input);protectStateDirectory(config.stateDir)
@@ -130,7 +168,7 @@ async function main(){
     }catch{}}
     for(const level of ['log','warn','error']){const original=console[level].bind(console);console[level]=(...values)=>{log(level,values);original(...values)}}
   }
-  const app=await createApplication(input)
+  const app=await createApplication(input,check?{}:{configFile,forceNoWechat:noWechat})
   console.log(`codex-Wechat ${VERSION} 已启动：${app.web.origin}。请用 scripts/open-page.ps1 打开已认证页面。`)
   if(check){const ready=app.host.available!==false;console.log(ready?'Codex 连接检查通过；未启动微信接收、未运行模型任务。':'桌面共享连接尚未就绪；请从共享启动入口打开桌面端。');await app.close();if(!ready)process.exitCode=1;return}
   let stopping=false

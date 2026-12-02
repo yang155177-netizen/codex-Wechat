@@ -147,3 +147,18 @@ independent mode retains its existing scope notice.
   workspace-add handler. Shared host registration uses the official desktop
   project-opening entry point and waits for native project identity; no private
   local registration is presented as desktop success.
+
+## Reloadable plugin lifecycle
+
+- `apply` returns explicit readiness and idle/quiesce/resume methods. Existing
+  callers may ignore the result. The host-only `startPaused` runtime option
+  prepares routes, tools, following subscriptions and per-bot transports before
+  accepting inbound messages; it is not a persisted WeChat option.
+- Bridge activity includes final answer delivery and the following state save,
+  rather than treating removal from the turn queue as completion. Management,
+  login and interaction operations participate in the idle check.
+- Quiescence stops and recreates polling channels if new work races the stop.
+  Existing cursor/deduplication behavior preserves the rest of an interrupted
+  batch. Cleanup awaits local effects, outbound work and state persistence.
+- Follow restoration uses only the persisted session identity. It skips archived
+  sessions and never creates a replacement conversation as a reload side effect.

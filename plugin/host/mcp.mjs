@@ -88,6 +88,15 @@ export function registerMcp(ctx, host, _web) {
       }
       if (!validId(request.id)) { error(res, 400, null, -32600, 'Invalid request id'); return }
       const {id, method, params = {}} = request
+      // Wait before consulting the replacement tool registry. Disconnect cancels
+      // this wait; an executable request is never put in the observation queue.
+      while(host.pluginTransition?.active){
+        const abort=new AbortController(),cancel=()=>abort.abort()
+        res.once('close',cancel)
+        try{if(res.destroyed)abort.abort();await host.waitPluginReady(abort.signal)}
+        finally{res.off('close',cancel)}
+      }
+      if(!active||host.closed||res.destroyed)throw Error('MCP unavailable')
       const reply = result => json(res, 200, {jsonrpc:'2.0', id, result})
       if (method === 'initialize') {
         const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)
