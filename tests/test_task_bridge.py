@@ -4,10 +4,11 @@ from steerwx.tasks import TaskStore
 from steerwx.task_bridge import dispatch_pending, flush_outbox
 
 
-def test_dispatch_replay_creates_one_task(tmp_path):
+@pytest.mark.parametrize('text', ['/codex demo inspect', '请查看项目结构'])
+def test_dispatch_replay_creates_one_task(tmp_path, text):
     from test_task_service import setup_service
     service, store, root = setup_service(tmp_path)
-    msg = {'message_id':'1','from_user_id':'u','message_type':1,'item_list':[{'type':1,'text_item':{'text':'/codex demo inspect'}}]}
+    msg = {'message_id':'1','from_user_id':'u','message_type':1,'item_list':[{'type':1,'text_item':{'text':text}}]}
     store.ingest('bot','c',[msg])
     dispatch_pending(store, service, 'u', lambda *a: None)
     store.ingest('bot','c',[msg])

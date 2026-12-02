@@ -113,7 +113,7 @@ def test_module_cli_help(module):
 def test_distribution_metadata_has_primary_and_legacy_entries():
     project = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
     assert project["project"]["name"] == "codex-wechat"
-    assert project["project"]["version"] == "0.3.0"
+    assert project["project"]["version"] == "0.4.0"
     assert project["project"]["scripts"]["codex-wechat"] == "steerwx.cli:main"
     assert project["project"]["scripts"]["steerwx"] == "steerwx.cli:main"
     assert project["project"]["scripts"]["clawbridge"] == "steerwx.cli:main"

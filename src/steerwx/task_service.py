@@ -10,6 +10,7 @@ from pathlib import Path
 from steerwx.adapters.codex_runner import run_task
 from steerwx.config import resolve_configured_project
 from steerwx.proposals import SCHEMA, apply_proposal, atomic_json, freeze, snapshot
+from steerwx.dialogue import Dialogue
 
 
 class TaskService:
@@ -17,6 +18,8 @@ class TaskService:
         self.store, self.config, self.runner = store, config, runner
         self.stop_event = threading.Event()
         self.worker = None
+        self.input_lock = threading.RLock()
+        self.dialogue = Dialogue(self)
 
     def start(self):
         self.store.recover()
@@ -39,10 +42,11 @@ class TaskService:
             return None
         cmd = parts[0].lower()
         known = {'/codex','/write','/resume','/tasks','/status','/result','/cancel','/approve','/reject','/file'}
-        if cmd not in known:
+        if cmd not in known and text.strip().startswith('/'):
             return None
         try:
-            reply = self._command(owner, source, cmd, parts)
+            with self.input_lock:
+                reply = self._command(owner, source, cmd, parts) if cmd in known else self.dialogue.handle(owner, source, text)
         except (ValueError, KeyError, OSError) as exc:
             reply = f'操作未执行：{exc}'
         self.store.enqueue(owner, reply, key=f'command:{owner}:{source}')
@@ -130,6 +134,14 @@ class TaskService:
             root = resolve_configured_project(self.config, t['project'])
             if str(root) != t['root']:
                 raise ValueError('项目目录已变化')
+            if t['kind'] == 'natural':
+                routed = self.dialogue.prepare(t, directory, Cancellation())
+                if routed is None:
+                    current = self.store.get(t['id'])
+                    self.store.enqueue(t['owner'], self.dialogue.notification(current), key=f'finished:{t["id"]}')
+                    return True
+                t = routed
+                root = resolve_configured_project(self.config, t['project'])
             prompt, before, schema_path = t['prompt'], None, None
             if t['kind'] == 'write':
                 before = snapshot(root)
@@ -170,5 +182,7 @@ class TaskService:
             text += f'\n完整文件：/file {aid}'
         if current['state'] == 'awaiting_approval':
             text += f'\n阅读修改后：/approve {t["id"]}\n拒绝：/reject {t["id"]}'
+        if current.get('natural'):
+            text = self.dialogue.notification(current)
         self.store.enqueue(t['owner'], text, key=f'finished:{t["id"]}')
         return True

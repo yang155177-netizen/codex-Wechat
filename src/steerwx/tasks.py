@@ -37,6 +37,11 @@ class TaskStore:
                 CREATE TABLE IF NOT EXISTS artifacts (
                   id TEXT PRIMARY KEY, task_id TEXT NOT NULL, owner TEXT NOT NULL,
                   path TEXT NOT NULL, digest TEXT NOT NULL, name TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS dialogues (
+                  owner TEXT PRIMARY KEY, project TEXT NOT NULL, generation INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS controls (
+                  owner TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL,
+                  target TEXT NOT NULL, reply TEXT, PRIMARY KEY(owner,source));
             ''')
 
     @contextmanager
@@ -78,6 +83,67 @@ class TaskStore:
     def list(self, owner, limit=10):
         with self.connect() as db:
             return [self.decode(r) for r in db.execute('SELECT * FROM tasks WHERE owner=? ORDER BY created DESC LIMIT ?', (owner, limit))]
+
+    def dialogue(self, owner):
+        with self.connect() as db:
+            row = db.execute('SELECT project,generation FROM dialogues WHERE owner=?', (owner,)).fetchone()
+            return dict(row) if row else {'project': '', 'generation': 0}
+
+    def prior_tasks(self, task_id, owner, limit=100):
+        with self.connect() as db:
+            return [self.decode(row) for row in db.execute(
+                'SELECT * FROM tasks WHERE owner=? AND rowid < '
+                '(SELECT rowid FROM tasks WHERE id=? AND owner=?) ORDER BY rowid DESC LIMIT ?',
+                (owner, task_id, owner, limit))]
+
+    def select_project(self, owner, project, *, reset=False):
+        with self.connect() as db:
+            row = db.execute('SELECT project,generation FROM dialogues WHERE owner=?', (owner,)).fetchone()
+            generation = row['generation'] if row else 0
+            if reset or row is None or row['project'] != project:
+                generation += 1
+            db.execute('INSERT OR REPLACE INTO dialogues VALUES (?,?,?)', (owner, project, generation))
+            return {'project': project, 'generation': generation}
+
+    def control(self, owner, source):
+        with self.connect() as db:
+            row = db.execute('SELECT * FROM controls WHERE owner=? AND source=?', (owner, source)).fetchone()
+            return dict(row) if row else None
+
+    def reserve_control(self, owner, source, action, target):
+        # Persist the target BEFORE applying anything. Replays never select a newer proposal.
+        with self.connect() as db:
+            db.execute('INSERT OR IGNORE INTO controls VALUES (?,?,?,?,NULL)', (owner, source, action, target))
+            return dict(db.execute('SELECT * FROM controls WHERE owner=? AND source=?', (owner, source)).fetchone())
+
+    def finish_control(self, owner, source, reply):
+        with self.connect() as db:
+            db.execute('UPDATE controls SET reply=? WHERE owner=? AND source=?', (reply, owner, source))
+
+    def preview_sent(self, task_id, owner):
+        with self.connect() as db:
+            return db.execute("SELECT 1 FROM outbox WHERE id=? AND owner=? AND state='accepted_unconfirmed'",
+                              ('finished:'+task_id, owner)).fetchone() is not None
+
+    def pending_proposals(self, owner, project):
+        with self.connect() as db:
+            rows = [self.decode(row) for row in db.execute(
+                "SELECT * FROM tasks WHERE owner=? AND project=? AND state='awaiting_approval' ORDER BY created",
+                (owner, project))]
+            now = time.time()
+            for row in rows:
+                if row.get('expires', 0) <= now:
+                    db.execute("UPDATE tasks SET state='expired',updated=? WHERE id=?", (now, row['id']))
+            return [row for row in rows if row.get('expires', 0) > now]
+
+    def retarget(self, task_id, owner, project, root, kind, **fields):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM tasks WHERE id=? AND owner=? AND state='running'", (task_id, owner)).fetchone()
+            if row is None:
+                raise ValueError('任务已停止')
+            payload = json.loads(row['payload']); payload.update(fields)
+            db.execute('UPDATE tasks SET project=?,root=?,kind=?,payload=? WHERE id=?',
+                       (project, root, kind, json.dumps(payload, ensure_ascii=False), task_id))
 
     def update(self, task_id, **fields):
         with self.connect() as db:

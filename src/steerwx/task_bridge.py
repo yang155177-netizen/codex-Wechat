@@ -122,7 +122,7 @@ def run_bridge():
             if text.split(maxsplit=1)[0].lower() == '/chat':
                 legacy_service._handle_chat(text, token, credentials.base_url, credentials.user_id, context, client=WeixinClient(), inbound_id=identity)
             else:
-                reply = legacy_service._work_reply(text, routes) or '命令：/codex /write /tasks /status /result /resume /approve /reject /cancel /file'
+                reply = legacy_service._work_reply(text, routes) or '可以直接告诉我需求，例如“看看项目结构”。说“帮助”查看用法；旧命令仍可使用。'
                 store.enqueue(credentials.user_id, reply, key='legacy:'+identity)
 
         last_watch = 0.0
