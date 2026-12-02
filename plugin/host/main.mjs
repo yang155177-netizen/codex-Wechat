@@ -15,11 +15,13 @@ import { registerDesktopMcp } from './desktop-mcp.mjs'
 import { protectStateDirectory } from './private-state.mjs'
 import { apply } from '../vendor/dsh-wechat/lib/index.js'
 import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
+import { normalizeConfig as normalizeWechatConfig } from '../vendor/dsh-wechat/lib/config.js'
 
 export const VERSION='0.6.0'
 export function defaultStateDir(){return path.join(process.env.LOCALAPPDATA??path.join(homedir(),'.local','state'),'codex-Wechat-Plugin')}
 export function resolveConfig(input={}){
   if(!input||Array.isArray(input)||typeof input!=='object')throw Error('配置必须是 JSON 对象')
+  if(input.wechat!==undefined&&input.wechat!==false&&(!input.wechat||typeof input.wechat!=='object'||Array.isArray(input.wechat)))throw Error('微信配置必须是对象或 false')
   const stateDir=path.resolve(input.stateDir??defaultStateDir()),codexHome=path.resolve(input.codexHome??path.join(homedir(),'.codex'))
   if(!path.isAbsolute(input.stateDir??stateDir)||!path.isAbsolute(input.codexHome??codexHome))throw Error('数据目录必须使用完整路径')
   const relative=path.relative(codexHome,stateDir)
@@ -29,10 +31,11 @@ export function resolveConfig(input={}){
   if(input.desktopRuntimeDir!==undefined&&(typeof input.desktopRuntimeDir!=='string'||!path.isAbsolute(input.desktopRuntimeDir)))throw Error('桌面连接目录必须使用完整路径')
   if(input.desktopRuntimeDir!==undefined&&input.desktopRuntimePath!==undefined)throw Error('不能同时设置桌面连接目录与固定连接文件')
   const port=input.port??0;if(!Number.isInteger(port)||port<0||port>65535)throw Error('无效端口')
-  if(input.wechat?.media?.dir!==undefined&&(typeof input.wechat.media.dir!=='string'||!path.isAbsolute(input.wechat.media.dir)))throw Error('附件目录必须使用完整路径')
-  const mediaDir=resolvePaths({...input.wechat,stateDir:path.join(stateDir,'wechat')}).media
+  if(input.wechat?.media?.dir!=null&&(typeof input.wechat.media.dir!=='string'||!path.isAbsolute(input.wechat.media.dir)))throw Error('附件目录必须使用完整路径')
+  const wechat=input.wechat===false?false:normalizeWechatConfig({autoLogin:false,qrInCard:true,...input.wechat,stateDir:path.join(stateDir,'wechat'),logLevel:input.wechat?.logLevel??'error'})
+  const mediaDir=resolvePaths({...wechat,stateDir:path.join(stateDir,'wechat')}).media
   const native=path.join(process.env.APPDATA??'', 'npm','node_modules','@openai','codex','node_modules','@openai','codex-win32-x64','vendor','x86_64-pc-windows-msvc','bin','codex.exe')
-  return {...input,stateDir,codexHome,mediaDir,port,defaultPermission:input.defaultPermission??'read-only',executable:input.executable??(process.platform==='win32'&&existsSync(native)?native:'codex')}
+  return {...input,wechat,stateDir,codexHome,mediaDir,port,defaultPermission:input.defaultPermission??'read-only',executable:input.executable??(process.platform==='win32'&&existsSync(native)?native:'codex')}
 }
 
 export function acquireLock(stateDir){
@@ -95,8 +98,8 @@ export async function createApplication(input={},dependencies={}){
         const result=await ctx.waterfall('user-questions/request',request,()=>web.interaction({...request,kind:'question'}))
         return JSON.stringify(result)
       }})
-    if(config.wechat!==false){
-      apply(ctx,{...config.wechat,stateDir:path.join(config.stateDir,'wechat'),autoLogin:false,qrInCard:true,logLevel:config.wechat?.logLevel??'error'})
+    if(config.wechat!==false&&config.wechat?.enabled!==false){
+      apply(ctx,config.wechat)
       const deadline=Date.now()+10000
       while(!host.tools.has('wechat_chat_info')){if(Date.now()>deadline)throw Error('微信插件启动失败');await delay(25)}
     }

@@ -116,7 +116,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 rem
 | `port` | 本地端口，`0` 自动选择空闲端口 |
 | `defaultPermission` | 新聊天默认权限：`read-only` 或 `workspace-write`；完全权限须在聊天中单独启用 |
 | `projects` | 额外登记项目，元素为 `{"path":"D:\\Projects\\demo","title":"示例"}` |
-| `wechat` | 设为 `false` 禁用微信；通常保留 `{"autoLogin":false}`，当前宿主不在启动时自动发起登录 |
+| `wechat` | 设为 `false` 或 `{"enabled":false}` 禁用微信，保留本机页面。默认 `autoLogin:false`；显式设为 `true` 时允许插件在未绑定时发起登录 |
+| `wechat.qrInCard` | 默认 `true`；显式设为 `false` 时不注册微信二维码管理卡片路由，适用于自行使用命令行绑定的配置 |
 | `wechat.media.dir` | 可选的附件缓存绝对路径；使用新的空目录或本组件已标记的专用目录，启动时保护目录权限；不填则使用 `stateDir\\wechat\\media` |
 
 ## 验证范围与来源

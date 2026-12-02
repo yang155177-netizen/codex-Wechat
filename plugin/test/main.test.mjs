@@ -7,6 +7,31 @@ import http from 'node:http'
 import { createApplication, resolveConfig, acquireLock } from '../host/main.mjs'
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
+test('host validates WeChat settings before plugin fallback can select unrelated state',()=>{
+  assert.throws(()=>resolveConfig({wechat:{progress:'not-a-mode'}}),/progress/)
+  assert.throws(()=>resolveConfig({wechat:[]}),/微信/)
+  assert.equal(resolveConfig({wechat:{enabled:'false'}}).wechat.enabled,false)
+  assert.equal(resolveConfig({}).wechat.autoLogin,false)
+  assert.equal(resolveConfig(resolveConfig({})).wechat.media.dir,null)
+  assert.equal(resolveConfig({wechat:{autoLogin:true,qrInCard:false}}).wechat.qrInCard,false)
+})
+test('disabled WeChat configuration keeps the local host available without waiting for plugin tools',async t=>{
+  const f=fixture(t)
+  const app=await createApplication({...f.config,wechat:{enabled:false}},{rpc:f.rpc,catalog:f.catalog})
+  t.after(()=>app.close())
+  assert.equal(app.host.tools.has('wechat_chat_info'),false)
+  assert.equal((await call(app,'/api/chats',{headers:{Authorization:'Bearer '+app.web.token}})).status,200)
+  assert.equal(f.closeCount,0)
+})
+test('explicit upstream card and automatic-login settings are not overwritten',async t=>{
+  const f=fixture(t);let requested=false
+  t.mock.method(globalThis,'fetch',async()=>{requested=true;throw Error('Fixture network disabled')})
+  const app=await createApplication({...f.config,wechat:{qrInCard:false,autoLogin:true,logLevel:'silent'}},{rpc:f.rpc,catalog:f.catalog})
+  t.after(()=>app.close());await tick()
+  assert.equal(requested,true,'explicit automatic login invokes the configured channel')
+  assert.equal(app.host.tools.has('wechat_chat_info'),true)
+  assert.equal((await call(app,'/dsh-wechat/api/status',{headers:{Authorization:'Bearer '+app.web.token}})).status,404)
+})
 test('desktop connection directory is explicit, absolute, and mutually exclusive with a pinned runtime',()=>{
   assert.throws(()=>resolveConfig({desktopRuntimeDir:'relative'}),/完整路径/)
   assert.throws(()=>resolveConfig({desktopRuntimeDir:path.resolve('one'),desktopRuntimePath:path.resolve('two.json')}),/同时/)
