@@ -19,6 +19,21 @@ MAX_LOG_BYTES = 4 * 1024 * 1024
 MAX_RESULT_BYTES = 1024 * 1024
 MAX_LINE_BYTES = 2 * MAX_RESULT_BYTES
 
+# Codex 0.137's Windows read-only command parser rejects ArrayLiteralAst,
+# including harmless-looking Select-Object Mode,Name. Guide syntax only;
+# the CLI's policy remains the authority for every command.
+WINDOWS_READONLY_INSTRUCTIONS = (
+    "This bridge runs read-only on Windows. Use simple literal PowerShell read commands, "
+    "one per tool call, with login=false. Examples: Get-ChildItem -Force; "
+    "Get-Content -LiteralPath 'README.md'; rg --files. "
+    "Do not use comma-separated property lists such as Select-Object Mode,Name, "
+    "array expressions, variables, script blocks, subexpressions, or command chains: "
+    "the read-only safety parser may reject these forms. Return the ordinary listing "
+    "instead of formatting it in the shell. Respect all policy denials; never bypass "
+    "restrictions, request elevation, change policies, or modify files. If a command "
+    "is denied, report that the task could not be completed."
+)
+
 
 @dataclass(slots=True)
 class TaskResult:
@@ -147,11 +162,18 @@ def run_task(
     project = resolve_configured_project(config, project_name)
     if session_id is not None:
         _session(session_id)
+    if os.name == "nt" and not config.codex_isolated:
+        # Preserve user developer_instructions when explicitly sharing their config.
+        prompt = "Windows read-only command compatibility:\n" + WINDOWS_READONLY_INSTRUCTIONS + "\n\nTask:\n" + prompt
     if timeout <= 0 or len(prompt.encode("utf-8")) > MAX_RESULT_BYTES:
         raise ValueError("INVALID_CODEX_REQUEST")
     executable = find_codex(config.codex_executable) if config.codex_executable else find_codex()
     command = [str(executable), "exec", "--json", "--sandbox", "read-only",
                "-c", 'approval_policy="never"', "--color", "never", "-C", str(project)]
+    if os.name == "nt":
+        command += ["-c", "allow_login_shell=false"]
+        if config.codex_isolated:
+            command += ["-c", "developer_instructions=" + json.dumps(WINDOWS_READONLY_INSTRUCTIONS)]
     if config.codex_isolated:
         command += ['--ignore-user-config', '--ignore-rules',
                     '-c', 'features.memories=false', '-c', 'features.apps=false',
@@ -181,6 +203,7 @@ def run_task(
     job = None
     workers = []
     state, final, failed, completed = "failed", "", False, False
+    policy_denied = False
     returncode = -1
     deadline = time.monotonic() + timeout
 
@@ -277,6 +300,14 @@ def run_task(
                         completed = True
                     elif kind == "item.completed":
                         item = event.get("item")
+                        if isinstance(item, dict) and item.get("type") == "command_execution":
+                            output = item.get("aggregated_output")
+                            if item.get("status") == "declined" or (
+                                item.get("exit_code") == -1 and isinstance(output, str)
+                                and "rejected: blocked by policy" in output
+                            ):
+                                policy_denied = True
+                                failed = True
                         if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                             raw = item["text"].encode("utf-8")
                             if len(raw) > MAX_RESULT_BYTES:
@@ -308,4 +339,6 @@ def run_task(
                     pipe.close()
     result_path.write_bytes(final.encode("utf-8"))
     message = final if state == "completed" else {"failed": "Codex 执行失败，请在电脑查看日志。", "cancelled": "Codex 任务已取消。", "timed_out": "Codex 执行超时。"}[state]
+    if state == "failed" and policy_denied:
+        message = "读取或执行命令被 Codex 安全策略拒绝，本次任务未完成。未放宽权限或应用修改；请在电脑检查执行日志。"
     return TaskResult(state == "completed", message, returncode, session_id, state, result_path)

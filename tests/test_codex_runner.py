@@ -15,7 +15,7 @@ SID = "12345678-1234-4234-8234-123456789abc"
 
 @pytest.fixture
 def config(tmp_path):
-    return AppConfig(tmp_path, Path(sys.executable), ChatConfig(), {"demo": tmp_path}, tmp_path / "config.toml")
+    return AppConfig(tmp_path, Path(sys.executable), ChatConfig(), {"demo": tmp_path}, tmp_path / "config.toml", codex_isolated=True)
 
 
 def fake_child(monkeypatch, tmp_path, script):
@@ -77,6 +77,68 @@ def test_terminal_failure_overrides_zero_exit(monkeypatch, tmp_path, config, eve
     fake_child(monkeypatch, tmp_path, f'import json\nprint(json.dumps({{"type":"{event}"}}))\n')
     result = codex.run_task(config, "demo", "inspect", tmp_path / "task")
     assert not result.ok and result.state == "failed"
+
+
+@pytest.mark.parametrize("status,exit_code,output", [
+    ("declined", -1, "command rejected: blocked by policy"),
+    ("failed", -1, "command rejected: blocked by policy"),
+])
+def test_policy_denial_is_not_success_even_with_final_answer(
+    monkeypatch, tmp_path, config, status, exit_code, output,
+):
+    events = [
+        {"type": "item.completed", "item": {"type": "command_execution",
+            "status": status, "exit_code": exit_code, "aggregated_output": output}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "Unable to read files."}},
+        {"type": "turn.completed"},
+    ]
+    fake_child(monkeypatch, tmp_path, 'import json\n' + ''.join(
+        f'print(json.dumps({event!r}))\n' for event in events))
+    result = codex.run_task(config, "demo", "inspect", tmp_path / "task")
+    assert not result.ok and result.state == "failed"
+    assert "策略" in result.message and "未完成" in result.message
+    assert result.result_path.read_text() == "Unable to read files."
+
+
+def test_ordinary_command_failure_can_recover(monkeypatch, tmp_path, config):
+    fake_child(monkeypatch, tmp_path,
+        'print(\'{"type":"item.completed","item":{"type":"command_execution","status":"failed","exit_code":1}}\')\n'
+        'print(\'{"type":"item.completed","item":{"type":"agent_message","text":"No matching files."}}\')\n'
+        'print(\'{"type":"turn.completed"}\')\n')
+    result = codex.run_task(config, "demo", "inspect", tmp_path / "task")
+    assert result.ok and result.message == "No matching files."
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows compatibility configuration")
+@pytest.mark.parametrize("resume", [None, SID])
+def test_windows_readonly_uses_compatible_shell_guidance(monkeypatch, tmp_path, config, resume):
+    captured = fake_child(monkeypatch, tmp_path, 'print(\'{"type":"turn.completed"}\')')
+    codex.run_task(config, "demo", "inspect", tmp_path / "task", session_id=resume)
+    command = captured["command"]
+    assert 'allow_login_shell=false' in command
+    guidance = next(value.split('=', 1)[1] for value in command
+                    if value.startswith('developer_instructions='))
+    instructions = json.loads(guidance)
+    assert 'Get-ChildItem -Force' in instructions
+    assert 'Mode,Name' in instructions and 'Do not' in instructions
+    assert 'never bypass' in instructions
+    assert command[command.index('--sandbox') + 1] == 'read-only'
+    assert 'approval_policy="never"' in command
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows compatibility configuration")
+def test_nonisolated_preserves_user_developer_instructions(monkeypatch, tmp_path, config):
+    from dataclasses import replace
+    config = replace(config, codex_isolated=False)
+    captured = fake_child(monkeypatch, tmp_path,
+        'import sys,json\nprompt=sys.stdin.read()\n'
+        'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":prompt}}))\n'
+        'print(json.dumps({"type":"turn.completed"}))\n')
+    result = codex.run_task(config, "demo", "Inspect my project.", tmp_path / "task")
+    assert not any(arg.startswith('developer_instructions=') for arg in captured['command'])
+    assert '--ignore-user-config' not in captured['command']
+    assert 'Get-ChildItem -Force' in result.message
+    assert result.message.endswith('Inspect my project.')
 
 
 @pytest.mark.parametrize("cancel", [False, True])
