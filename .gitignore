@@ -47,3 +47,13 @@ outputs/
 *qrcode*.png
 *.whl
 *.zip
+node_modules/
+instance.lock
+runtime.json
+host-sessions.json
+projects.json
+.codex-wechat-state
+plugin/config.json
+credentials.json
+state.json
+login-qrcode.*

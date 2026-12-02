@@ -1,0 +1,115 @@
+# dsh-wechat local compatibility patches
+
+Vendored upstream: https://github.com/zgat/dsh-wechat
+
+Base commit: `e6528539643f9e6959d4fd94d5d75d2f339298f0` (package version 0.3.15).
+The upstream MIT license and copyright notice remain in
+`vendor/dsh-wechat/LICENSE`. These edits are local changes, not claims about
+upstream behavior or endorsement.
+
+## `lib/index.js`
+
+- Define the media URL callback at plugin scope and assign it only after the
+  authenticated route is registered, respecting `media.serveInbound`. This
+  fixes the undefined `cardMediaUrl` reference when inbound media is rendered.
+- Return the shutdown promise from the effect disposer, so the embedding host
+  can await channels stopping and the final store flush.
+- Require every expected interaction text chunk to have been sent before the
+  interaction delivery callback succeeds. Partial delivery delegates to the
+  original client and does not open a WeChat approval window.
+
+## `lib/commands.js`
+
+- Add exact Chinese management phrases for projects, chats, status, cancellation,
+  new chats, following, models, settings, reasoning and permission presets.
+- Keep slash-command parsing and existing handlers. Matching is anchored to the
+  whole message; quoted requests, prose containing keywords, multiline/chained
+  instructions and model/permission parameters with extra prose are not parsed
+  as natural management commands.
+- The natural permission alias takes one preset token. It cannot supply the
+  full-access confirmation word. The upstream explicit
+  `/permission danger-full-access confirm` and owner checks remain unchanged.
+- `lib/bridge.js` resolves an exact displayed chat title as well as the existing
+  index or ID. Duplicate titles are refused before any binding changes, so
+  `继续聊天 <title>` has the same semantics advertised by the local parser.
+
+## Verification
+
+`test/vendor-integration.test.mjs` starts the actual plugin with temporary state,
+no login, fake services and forbidden network access. It exercises registered
+routes/tools, media linking, awaited shutdown, natural aliases, ordinary-message
+boundaries, slash compatibility and full-access confirmation. The unchanged
+upstream test suite remains available for regression checks.
+
+## Windows portability
+
+- `lib/bridge.js`: expand a leading `~/` or `~\` using native path joining,
+  including mixed separators in the suffix. Raw string substitution previously
+  produced a mixed Windows/POSIX path and failed the existing portability test.
+- Workspace integration fixtures use an existing native temporary directory,
+  quote it in commands, and compare native path strings. Four cases assumed
+  `/tmp` existed on every machine, causing actual directory checks to fail on
+  Windows. State-path and macOS plist helper assertions likewise use `path.join`;
+  this does not add macOS launchd support to Windows.
+- The source safety scan compares native relative paths, so it finds
+  `lib/index.js` on Windows instead of dereferencing an absent scan result.
+- The credential persistence test keeps mode 0600 assertions on POSIX. Windows
+  mode bits cannot represent ACL isolation; that platform checks file access and
+  the embedding host is responsible for protecting the private state directory
+  before plugin load. Host ACL integration tests provide the actual Windows
+  security check. No subprocess capability is added to vendored runtime code.
+
+## Trusted attachment metadata
+
+- `lib/bridge.js` passes the downloaded file metadata alongside the prompt to
+  `createTextUserMessage` in `lib/harness.js`.
+- The message's optional `attachments` array copies only `path`, `name`, `size`
+  and `type` scalar fields from valid download records. The array and each record
+  are frozen with the rest of the message. No paths are inferred from user text.
+- This metadata is provenance, not permission to open an arbitrary path. The
+  embedding host validates the download directory, real path and content limits
+  before converting supported images to native model input.
+
+## Existing chat continuity
+
+- `lib/bridge.js` preserves the original binding when resuming a selected chat
+  fails. Busy, unavailable and unexpected failures all return an explicit error
+  instead of silently creating a new conversation. Structured host error codes
+  are retained for callers.
+- Binding an already-live web agent registers the WeChat channel brief on that
+  agent's context. A weak set prevents duplicate registration across repeated
+  messages while leaving unrelated web chats untouched.
+
+## Codex management wording
+
+- Error messages, archived-chat notices, recaps and settings identify Codex as
+  the executor. When embedded in this host, login help points to its local
+  management page instead of the upstream DSH command-line launcher.
+
+- The fork's command help, project/chat/model lists and status labels use plain
+  Chinese and lead with natural phrases such as `有哪些项目`, `切换到 名称`,
+  `继续聊天 序号` and `开始新对话`. Slash commands remain compatible; full-access
+  confirmation still requires the exact existing slash command.
+- `配置项目，名称` and `配置项目 名称` switch one project. Quoted, multiline,
+  punctuated chains and explicit follow-on actions are not management commands.
+- Follow notifications describe only the shared component webpage/WeChat
+  session, without claiming access to another desktop client's live turns.
+- Affected upstream copy assertions are updated to the fork's visible wording.
+- `lib/onboarding.js` introduces the Codex component in a short first-contact
+  welcome, leads with natural project/chat/status phrases, and tells the user to
+  inspect the full preview before a standalone `允许`, `拒绝` or `取消` reply.
+  Casual `好` and `ok` are explicitly excluded from approval. It does not claim
+  to control another desktop client's live conversation.
+
+## `lib/approval.js`
+
+- Intentionally tighten approvals to complete `允许`, `批准`, `确认执行`,
+  `确认修改`, `allow` or `approve`. Casual acknowledgements, numeric option 1,
+  punctuation, quotes and slash prefixes no longer grant approval. Explicit
+  refusal/cancellation aliases and question option parsing remain available.
+- Approval records cannot accept an answer until the preview send promise
+  succeeds. Early explicit control replies are consumed without settling the
+  request; a fresh reply is required. Failed delivery delegates to the original
+  client. `isWaiting` reports approval readiness only after delivery.
+- Corresponding upstream approval expectations are updated as an intentional
+  local security change; no test is skipped.

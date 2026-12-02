@@ -1,0 +1,8 @@
+node_modules/
+*.tgz
+releases/
+.DS_Store
+*.log
+
+# evidence bundles are generated artifacts, not source
+evidence/

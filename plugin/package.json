@@ -1,0 +1,15 @@
+{
+  "name": "codex-wechat-plugin",
+  "version": "0.6.0",
+  "private": true,
+  "type": "module",
+  "description": "dsh-wechat channel with a local Codex host",
+  "license": "MIT",
+  "engines": {"node": ">=24"},
+  "scripts": {
+    "start": "node host/main.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:upstream": "node --test vendor/dsh-wechat/test/*.test.mjs"
+  },
+  "devDependencies": {"@deepseek-ai/cordis": "^4.0.4", "qrcode": "^1.5.4"}
+}

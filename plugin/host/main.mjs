@@ -1,0 +1,130 @@
+import { mkdirSync, readFileSync, writeFileSync, openSync, closeSync, unlinkSync, existsSync, appendFileSync, statSync, renameSync } from 'node:fs'
+import { homedir } from 'node:os'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createContext } from './context.mjs'
+import { createWebHost } from './web.mjs'
+import { CodexRpc } from './rpc.mjs'
+import { CodexCatalog } from './catalog.mjs'
+import { CodexHost } from './codex-host.mjs'
+import { registerMcp } from './mcp.mjs'
+import { protectStateDirectory } from './private-state.mjs'
+import { apply } from '../vendor/dsh-wechat/lib/index.js'
+import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
+
+export const VERSION='0.6.0'
+export function defaultStateDir(){return path.join(process.env.LOCALAPPDATA??path.join(homedir(),'.local','state'),'codex-Wechat-Plugin')}
+export function resolveConfig(input={}){
+  if(!input||Array.isArray(input)||typeof input!=='object')throw Error('配置必须是 JSON 对象')
+  const stateDir=path.resolve(input.stateDir??defaultStateDir()),codexHome=path.resolve(input.codexHome??path.join(homedir(),'.codex'))
+  if(!path.isAbsolute(input.stateDir??stateDir)||!path.isAbsolute(input.codexHome??codexHome))throw Error('数据目录必须使用完整路径')
+  const relative=path.relative(codexHome,stateDir)
+  if(relative===''||(!relative.startsWith('..')&&!path.isAbsolute(relative)))throw Error('组件数据目录必须放在 Codex 配置目录之外')
+  if(!['read-only','workspace-write'].includes(input.defaultPermission??'read-only'))throw Error('默认权限只能为只读或项目写入；完全权限必须在聊天中单独启用')
+  const port=input.port??0;if(!Number.isInteger(port)||port<0||port>65535)throw Error('无效端口')
+  if(input.wechat?.media?.dir!==undefined&&(typeof input.wechat.media.dir!=='string'||!path.isAbsolute(input.wechat.media.dir)))throw Error('附件目录必须使用完整路径')
+  const mediaDir=resolvePaths({...input.wechat,stateDir:path.join(stateDir,'wechat')}).media
+  const native=path.join(process.env.APPDATA??'', 'npm','node_modules','@openai','codex','node_modules','@openai','codex-win32-x64','vendor','x86_64-pc-windows-msvc','bin','codex.exe')
+  return {...input,stateDir,codexHome,mediaDir,port,defaultPermission:input.defaultPermission??'read-only',executable:input.executable??(process.platform==='win32'&&existsSync(native)?native:'codex')}
+}
+
+export function acquireLock(stateDir){
+  mkdirSync(stateDir,{recursive:true,mode:0o700})
+  const file=path.join(stateDir,'instance.lock')
+  for(let attempt=0;attempt<2;attempt++){
+    try{const fd=openSync(file,'wx',0o600);writeFileSync(fd,JSON.stringify({pid:process.pid}));closeSync(fd)
+      return ()=>{try{if(JSON.parse(readFileSync(file,'utf8')).pid===process.pid)unlinkSync(file)}catch{}}
+    }catch(error){
+      if(error.code!=='EEXIST')throw error
+      let pid;try{pid=JSON.parse(readFileSync(file,'utf8')).pid}catch{throw Error('实例锁损坏，请先确认组件没有运行，再移除 instance.lock')}
+      if(!Number.isInteger(pid)||pid<=0)throw Error('实例锁无效')
+      try{process.kill(pid,0);throw Error('组件已经运行，请打开已有页面')}catch(e){if(e.code!=='ESRCH')throw e}
+      unlinkSync(file)
+    }
+  }
+  throw Error('无法获取实例锁')
+}
+
+export async function createApplication(input={},dependencies={}){
+  const config=resolveConfig(input)
+  protectStateDirectory(config.stateDir)
+  if(config.wechat?.media?.dir)protectStateDirectory(config.mediaDir)
+  const release=acquireLock(config.stateDir)
+  const ctx=createContext(),web=createWebHost(ctx,{port:config.port})
+  let host,unregister,closing
+  const runtimeFile=path.join(config.stateDir,'runtime.json')
+  const close=()=>closing??=(async()=>{
+    try{await host?.close()}finally{
+      try{await ctx.dispose()}finally{
+        unregister?.();await web.close()
+        try{if(JSON.parse(readFileSync(runtimeFile,'utf8')).pid===process.pid)unlinkSync(runtimeFile)}catch{}
+        release()
+      }
+    }
+  })()
+  try{
+    const catalog=dependencies.catalog??new CodexCatalog({codexHome:config.codexHome,stateDir:config.stateDir})
+    for(const project of config.projects??[])catalog.registerWorkspace(project.path,project.title)
+    const rpc=dependencies.rpc??new CodexRpc({executable:config.executable,codexHome:config.codexHome,cwd:config.stateDir,model:config.model,httpOnly:config.httpOnly===true})
+    await web.start()
+    ctx.get('webServer').register({kind:'prefix',path:'/api/shutdown',handler:async(req,res)=>{
+      if(req.method!=='POST'){res.writeHead(405);res.end();return}
+      res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true}))
+      setImmediate(()=>void close().catch(()=>{process.exitCode=1}))
+    }})
+    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,defaultModel:config.model,defaultPermission:config.defaultPermission,web})
+    unregister=registerMcp(ctx,host,web)
+    ctx.get('tools').register({name:'wechat_ask_user',description:'Ask the owner a concise question with optional choices; wait for the answer in WeChat or the local page.',
+      parameters:{type:'object',properties:{question:{type:'string'},options:{type:'array',items:{type:'string'},maxItems:5}},required:['question'],additionalProperties:false},
+      execute:async args=>{
+        if(typeof args.question!=='string'||!args.question.trim()||args.question.length>4000||args.options!==undefined&&(!Array.isArray(args.options)||args.options.length>5||args.options.some(x=>typeof x!=='string'||!x.trim()||x.length>200)))throw Error('无效问题')
+        const agent=ctx.get('agents').currentInitiator();if(!agent?.active)throw Error('会话不在运行中')
+        const request={agent,signal:agent.active.abort.signal,questions:[{id:'owner',header:'请回答',question:args.question,options:(args.options??[]).map(label=>({label,description:''}))}]}
+        const result=await ctx.waterfall('user-questions/request',request,()=>web.interaction({...request,kind:'question'}))
+        return JSON.stringify(result)
+      }})
+    if(config.wechat!==false){
+      apply(ctx,{...config.wechat,stateDir:path.join(config.stateDir,'wechat'),autoLogin:false,qrInCard:true,logLevel:config.wechat?.logLevel??'error'})
+      const deadline=Date.now()+10000
+      while(!host.tools.has('wechat_chat_info')){if(Date.now()>deadline)throw Error('微信插件启动失败');await delay(25)}
+    }
+    await host.start()
+    writeFileSync(runtimeFile,JSON.stringify({pid:process.pid,origin:web.origin,url:web.url,version:VERSION}),{mode:0o600})
+    return {ctx,web,host,config,close}
+  }catch(error){await close().catch(()=>{});throw error}
+}
+
+async function main(){
+  const args=process.argv.slice(2);let file,noWechat=false,check=false
+  for(let i=0;i<args.length;i++){
+    if(args[i]==='--config'&&args[i+1])file=path.resolve(args[++i])
+    else if(args[i]==='--no-wechat')noWechat=true
+    else if(args[i]==='--check')check=true
+    else throw Error('用法：node host/main.mjs [--config 完整配置路径] [--no-wechat] [--check]')
+  }
+  const defaultFile=path.join(defaultStateDir(),'config.json')
+  const input=file||existsSync(defaultFile)?JSON.parse(readFileSync(file??defaultFile,'utf8')):{}
+  if(noWechat||check)input.wechat=false
+  if(!check){
+    const config=resolveConfig(input);protectStateDirectory(config.stateDir)
+    const folder=path.join(config.stateDir,'logs');protectStateDirectory(folder)
+    const logfile=path.join(folder,'host.log')
+    const log=(level,values)=>{try{
+      if(existsSync(logfile)&&statSync(logfile).size>2*1024*1024){const previous=logfile+'.1';if(existsSync(previous))unlinkSync(previous);renameSync(logfile,previous)}
+      appendFileSync(logfile,new Date().toISOString()+' '+level+' '+values.map(String).join(' ')+'\n',{mode:0o600})
+    }catch{}}
+    for(const level of ['log','warn','error']){const original=console[level].bind(console);console[level]=(...values)=>{log(level,values);original(...values)}}
+  }
+  const app=await createApplication(input)
+  console.log(`codex-Wechat ${VERSION} 已启动：${app.web.origin}。请用 scripts/open-page.ps1 打开已认证页面。`)
+  if(check){console.log('Codex 连接检查通过；未启动微信接收、未运行模型任务。');await app.close();return}
+  let stopping=false
+  const stop=async()=>{if(stopping)return;stopping=true;await app.close();process.exitCode=0}
+  process.once('SIGINT',stop);process.once('SIGTERM',stop)
+  const fail=async()=>{console.error('组件遇到未处理错误，正在停止；请重新启动。');await app.close().catch(()=>{});process.exitCode=1}
+  process.once('uncaughtException',fail);process.once('unhandledRejection',fail)
+}
+if(process.argv[1]&&import.meta.url===pathToFileURL(path.resolve(process.argv[1])).href){
+  main().catch(error=>{console.error('启动失败：'+error.message);process.exitCode=1})
+}

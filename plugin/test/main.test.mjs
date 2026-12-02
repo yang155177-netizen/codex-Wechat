@@ -1,0 +1,143 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import http from 'node:http'
+import { createApplication, resolveConfig, acquireLock } from '../host/main.mjs'
+
+const tick=()=>new Promise(resolve=>setImmediate(resolve))
+function fixture(t,{failStart=false}={}) {
+  const base=fs.mkdtempSync(path.join(os.tmpdir(),'cw-main-'))
+  const stateDir=path.join(base,'state'),codexHome=path.join(base,'codex'),cwd=path.join(base,'project')
+  fs.mkdirSync(codexHome);fs.mkdirSync(cwd)
+  let closeCount=0
+  const calls=[]
+  const rpc={
+    options:{},onNotification(){},onRequest(){},onFailure(){},
+    async start(){if(failStart)throw Error('fixture startup failure')},
+    async close(){closeCount++},
+    async request(method,params){
+      calls.push({method,params})
+      if(method==='config/read')return {config:{}}
+      if(method==='model/list')return {data:[]}
+      if(method==='thread/start')return {thread:{id:'fixture-native',cwd}}
+      if(method==='turn/start')return {turn:{id:'fixture-turn'}}
+      return {}
+    },
+  }
+  const catalog={threads:()=>[],listWorkspaces:()=>[{id:'fixture-project',path:cwd,title:'Test',sessionIds:[]}],readMessages:()=>[],registerWorkspace:()=>{}}
+  let app
+  t.after(async()=>{
+    await app?.close()
+    assert.equal(path.dirname(path.resolve(base)),path.resolve(os.tmpdir()))
+    assert.ok(path.basename(base).startsWith('cw-main-'))
+    fs.rmSync(base,{recursive:true,force:true})
+  })
+  return {base,stateDir,codexHome,cwd,rpc,calls,catalog,get closeCount(){return closeCount},
+    config:{stateDir,codexHome,wechat:false},
+    async boot(){app=await createApplication(this.config,{rpc,catalog});return app},
+  }
+}
+function call(app,url,{method='GET',headers={},body}={}) {
+  return new Promise((resolve,reject)=>{
+    const req=http.request(app.web.origin+url,{method,headers},res=>{
+      let text='';res.on('data',chunk=>text+=chunk)
+      res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,text}))
+    });req.on('error',reject);req.end(body)
+  })
+}
+
+test('fake app boot binds only loopback, protects private routes, writes runtime and releases lock',async t=>{
+  const f=fixture(t),app=await f.boot()
+  assert.match(app.web.origin,/^http:\/\/127\.0\.0\.1:\d+$/)
+  const record=JSON.parse(fs.readFileSync(path.join(f.stateDir,'runtime.json'),'utf8'))
+  assert.equal(record.pid,process.pid);assert.equal(record.url,app.web.url)
+  assert.equal((await call(app,'/api/projects')).status,401)
+  const authenticated=await call(app,'/api/projects',{headers:{Authorization:'Bearer '+app.web.token}})
+  assert.equal(authenticated.status,200)
+  assert.equal(JSON.parse(authenticated.text)[0].path,f.cwd)
+  assert.ok(!(await call(app,'/')).text.includes(app.web.token))
+  assert.ok(f.calls.some(x=>x.method==='config/read'))
+  await app.close()
+  assert.equal(f.closeCount,1)
+  assert.equal(fs.existsSync(path.join(f.stateDir,'runtime.json')),false)
+  assert.equal(fs.existsSync(path.join(f.stateDir,'instance.lock')),false)
+})
+
+test('duplicate instance cannot replace current runtime and unauthenticated shutdown cannot stop it',async t=>{
+  const f=fixture(t),app=await f.boot(),before=fs.readFileSync(path.join(f.stateDir,'runtime.json'),'utf8')
+  await assert.rejects(()=>createApplication(f.config,{rpc:f.rpc,catalog:f.catalog}),/已经运行/)
+  assert.equal(fs.readFileSync(path.join(f.stateDir,'runtime.json'),'utf8'),before)
+  assert.equal((await call(app,'/api/shutdown',{method:'POST'})).status,401)
+  assert.equal(f.closeCount,0)
+  assert.equal((await call(app,'/api/shutdown',{method:'POST',headers:{Authorization:'Bearer '+app.web.token,Origin:'https://other.example'}})).status,403)
+  assert.equal(f.closeCount,0)
+  assert.equal((await call(app,'/api/shutdown',{method:'POST',headers:{Authorization:'Bearer '+app.web.token}})).status,200)
+  for(let i=0;i<30&&fs.existsSync(path.join(f.stateDir,'instance.lock'));i++)await new Promise(resolve=>setTimeout(resolve,10))
+  assert.equal(f.closeCount,1)
+  assert.equal(fs.existsSync(path.join(f.stateDir,'instance.lock')),false)
+})
+
+test('boot failure closes fake RPC and leaves no runtime or lock',async t=>{
+  const f=fixture(t,{failStart:true})
+  await assert.rejects(()=>f.boot(),/fixture startup failure/)
+  assert.equal(f.closeCount,1)
+  assert.equal(fs.existsSync(path.join(f.stateDir,'instance.lock')),false)
+  assert.equal(fs.existsSync(path.join(f.stateDir,'runtime.json')),false)
+})
+
+test('host question tool reaches authenticated page and resolves once to caller',async t=>{
+  const f=fixture(t),app=await f.boot()
+  const {agent}=await app.host.create({sessionId:'fixture-alias',meta:{cwd:f.cwd}})
+  agent.followup({role:'user',content:[{type:'text',text:'ask me'}]});await tick()
+  const result=app.host.callTool(agent.id,'wechat_ask_user',{question:'Which?',options:['A','B']})
+  await tick()
+  const headers={Authorization:'Bearer '+app.web.token}
+  const pending=JSON.parse((await call(app,'/api/pending',{headers})).text)
+  assert.equal(pending.length,1);assert.equal(pending[0].sessionId,agent.id)
+  const answer={answers:[{id:'owner',selected:['A']}]}
+  const body=JSON.stringify({id:pending[0].id,answer})
+  assert.equal((await call(app,'/api/answer',{method:'POST',headers,body})).status,200)
+  assert.deepEqual(JSON.parse(await result),answer)
+  assert.equal((await call(app,'/api/answer',{method:'POST',headers,body})).status,409)
+  await assert.rejects(()=>app.host.callTool(agent.id,'wechat_ask_user',{question:'',options:[]}))
+})
+
+test('concurrent closes await the same full teardown',async t=>{
+  const f=fixture(t),app=await f.boot()
+  let release
+  f.rpc.close=()=>new Promise(resolve=>{release=resolve})
+  const first=app.close();await tick()
+  let completed=false
+  const second=app.close().then(()=>{completed=true})
+  await tick()
+  const early=completed
+  release();await Promise.all([first,second])
+  assert.equal(early,false,'a concurrent close must wait until resources and lock are released')
+})
+
+test('configuration refuses relative private paths and full-access startup default',t=>{
+  const f=fixture(t)
+  assert.throws(()=>resolveConfig({...f.config,stateDir:'relative'}))
+  assert.throws(()=>resolveConfig({...f.config,stateDir:path.join(f.codexHome,'bridge')}))
+  assert.throws(()=>resolveConfig({...f.config,defaultPermission:'danger-full-access'}))
+  assert.throws(()=>resolveConfig({...f.config,port:65536}))
+  assert.equal(resolveConfig(f.config).defaultPermission,'read-only')
+})
+
+test('malformed instance lock fails closed without overwriting the record',t=>{
+  const f=fixture(t);fs.mkdirSync(f.stateDir)
+  const file=path.join(f.stateDir,'instance.lock');fs.writeFileSync(file,'not-json')
+  assert.throws(()=>acquireLock(f.stateDir))
+  assert.equal(fs.readFileSync(file,'utf8'),'not-json')
+})
+
+test('custom media folder is protected and shared by host and WeChat storage',async t=>{
+  const f=fixture(t),mediaDir=path.join(f.base,'附件缓存')
+  f.config.wechat={media:{dir:mediaDir}}
+  const app=await f.boot()
+  assert.equal(app.host.mediaDir,mediaDir)
+  assert.equal(fs.readFileSync(path.join(mediaDir,'.codex-wechat-state'),'utf8'),'codex-wechat-private-v1')
+  assert.throws(()=>resolveConfig({...f.config,wechat:{media:{dir:'relative'}}}),/完整路径/)
+})
