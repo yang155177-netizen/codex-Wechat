@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "codex-wechat"
+version = "0.3.0"
+description = "Use WeChat to run independent local Codex tasks with reviewed file changes."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "codex-Wechat contributors"}]
+dependencies = [
+  "cryptography>=44.0",
+  "keyring>=25.0",
+  "playwright>=1.48",
+  "qrcode>=8.0",
+  "requests>=2.32",
+]
+
+[project.scripts]
+codex-wechat = "steerwx.cli:main"
+steerwx = "steerwx.cli:main"
+clawbridge = "steerwx.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/steerwx", "src/clawbridge"]

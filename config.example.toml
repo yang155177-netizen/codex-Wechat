@@ -1,0 +1,12 @@
+# Documentation example only. The setup helper writes your real config outside this repo.
+# Default private location: %LOCALAPPDATA%\codex-Wechat\config.toml
+
+[codex]
+executable = 'C:\path\to\native\codex.exe'
+isolated_config = true
+http_only = true
+# Optional: use a model available to your Codex account.
+# model = "your-available-model"
+
+[projects.demo]
+root = 'D:\Projects\demo'
