@@ -7,6 +7,14 @@ The upstream MIT license and copyright notice remain in
 `vendor/dsh-wechat/LICENSE`. These edits are local changes, not claims about
 upstream behavior or endorsement.
 
+## `lib/store.js` and `lib/retry.js`
+
+- Serialize account updates and persist a replacement before switching the
+  in-memory credential. Exclude environment tokens from multi-bot snapshots.
+- Extend bounded Windows retries on file sharing errors. The rebind test waits
+  for the replacement receiver to start before checking the committed file.
+  Extra tests cover failed writes, overlapping account changes and retry limits.
+
 ## `lib/index.js`
 
 - Define the media URL callback at plugin scope and assign it only after the

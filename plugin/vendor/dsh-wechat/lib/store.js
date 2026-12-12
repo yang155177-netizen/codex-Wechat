@@ -47,18 +47,17 @@ async function writeJsonAtomic(filePath, value, mode = 0o600) {
   // The directory holds credentials: 0700 keeps its listing private as well.
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
   const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode })
-  await chmod(temporary, mode)
   try {
+    await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode })
+    await chmod(temporary, mode)
     // Windows refuses the replace while another process holds the target open.
     await withRetries(() => rename(temporary, filePath))
   } catch (error) {
     // A leftover `${file}.<pid>.<ts>.tmp` keeps a full copy of the content on disk — for
     // credentials.json that is a live token surviving `/logout`.
-    await rm(temporary, { force: true }).catch(() => {})
+    await withRetries(() => rm(temporary, { force: true })).catch(() => {})
     throw error
   }
-  await chmod(filePath, mode)
 }
 
 /**
@@ -340,6 +339,10 @@ export class WechatStore {
    * @returns {Promise<string>} the label now in effect.
    */
   async setBotLabel(botId, label) {
+    return this.#enqueueWrite(() => this.#renameBot(botId, label))
+  }
+
+  async #renameBot(botId, label) {
     const record = this.credentialsFor(botId)
     if (!record) throw new Error(`未知 bot：${botId}`)
     const clean = String(label ?? '')
@@ -350,11 +353,17 @@ export class WechatStore {
     const bots = { ...(this.#credentials?.bots ?? {}) }
     bots[botId] = { ...record, ...(clean ? { label: clean } : {}) }
     if (!clean) delete bots[botId].label
+    if (record.source !== 'env') await this.#persistBots(bots)
     this.#credentials = { version: 2, bots }
-    if (record.source !== 'env') {
-      await this.#enqueueWrite(() => writeJsonAtomic(this.paths.credentials, this.#credentials))
-    }
     return this.labelFor(botId)
+  }
+
+  // Called within the write queue. A second bot must never carry an
+  // environment-provided token into a file snapshot.
+  async #persistBots(bots) {
+    const entries = Object.entries(bots).filter(([, record]) => record.source !== 'env')
+    if (!entries.length) return withRetries(() => rm(this.paths.credentials, { force: true }))
+    await writeJsonAtomic(this.paths.credentials, { version: 2, bots: Object.fromEntries(entries) })
   }
 
   /** @returns {object|null} the primary bot's credential (compatibility accessor). */
@@ -467,6 +476,12 @@ export class WechatStore {
    * @returns {Promise<object|null>} the stored credential.
    */
   async saveCredentials(botIdOrCredentials, maybeCredentials) {
+    // Serialize the read/modify/write as a unit. A failed rebind must not
+    // change the active credential or be picked up by the next label update.
+    return this.#enqueueWrite(() => this.#saveBot(botIdOrCredentials, maybeCredentials))
+  }
+
+  async #saveBot(botIdOrCredentials, maybeCredentials) {
     const credentials = maybeCredentials ?? botIdOrCredentials ?? {}
     const requested = maybeCredentials ? botIdOrCredentials : null
     const botId = String(
@@ -484,12 +499,11 @@ export class WechatStore {
       botId,
       source,
     }
+    if (source !== 'env') await this.#persistBots(next.bots)
     this.#credentials = next
     this.#botState(botId)
     this.#seen.set(botId, new Set(this.#seen.get(botId) ?? []))
     if (!this.#tokens.has(botId)) this.#tokens.set(botId, new Map())
-    // An env-provided credential is authoritative and must never be written to disk.
-    if (source !== 'env') await this.#enqueueWrite(() => writeJsonAtomic(this.paths.credentials, next))
     this.logger?.info?.(`credentials for bot ${botId} saved${source === 'env' ? ' (env, not written)' : ` to ${this.paths.credentials}`}`)
     return this.credentialsFor(botId)
   }
@@ -501,6 +515,11 @@ export class WechatStore {
    * @returns {Promise<void>}
    */
   async clearCredentials(botId, { keepCursor = false, all = false } = {}) {
+    await this.#enqueueWrite(() => this.#forgetBots(botId, keepCursor, all))
+    await this.saveState()
+  }
+
+  async #forgetBots(botId, keepCursor, all) {
     const ids = all ? this.botIds : [botId ?? this.primaryBotId].filter(Boolean)
     const bots = { ...(this.#credentials?.bots ?? {}) }
     for (const id of ids) {
@@ -521,12 +540,8 @@ export class WechatStore {
       }
     }
     this.#credentials = { version: 2, bots }
-    await this.#enqueueWrite(async () => {
-      if (this.botIds.length === 0) await withRetries(() => rm(this.paths.credentials, { force: true }))
-      else await writeJsonAtomic(this.paths.credentials, this.#credentials)
-      await this.#clearCredentialTemps()
-    })
-    await this.saveState()
+    await this.#persistBots(bots)
+    await this.#clearCredentialTemps()
   }
 
   /** Remove credential temp copies left behind by a failed atomic write. */

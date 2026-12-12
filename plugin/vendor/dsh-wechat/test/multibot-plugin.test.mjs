@@ -286,19 +286,13 @@ test('re-scanning an already running bot replaces its channel and token', async 
     await waitFor(() => gLogin.state.qrIssued > 0, { timeoutMs: 8_000, label: 'qr issued' })
     gLogin.state.qrPhase = 'confirmed'
 
-    // The bound credential now carries the token from the scan…
-    const onDisk = await waitFor(
-      async () => {
-        const raw = JSON.parse(await readFile(path.join(stateDir, 'credentials.json'), 'utf8'))
-        return raw.bots?.['bot-a@im.bot']?.botToken === 'token-rebound' ? raw : null
-      },
-      { timeoutMs: 8_000, label: 'credential rebound' },
-    )
+    // The replacement channel starts only after the credential commit. Poll
+    // the gateway so the test itself does not keep locking the file on Windows.
+    await waitFor(() => gLogin.state.polls > 0, { timeoutMs: 8_000, label: 'rebound channel polls' })
+    const onDisk = JSON.parse(await readFile(path.join(stateDir, 'credentials.json'), 'utf8'))
+    assert.equal(onDisk.bots?.['bot-a@im.bot']?.botToken, 'token-rebound')
     assert.ok(onDisk.bots['bot-a@im.bot'], 'the bot stayed bound')
     assert.equal(Object.keys(onDisk.bots).length, 1, 're-binding does not duplicate the bot')
-
-    // …and the replacement channel polls the gateway that issued it.
-    await waitFor(() => gLogin.state.polls > 0, { timeoutMs: 8_000, label: 'rebound channel polls' })
   } finally {
     try {
       await fiber?.dispose?.()

@@ -22,8 +22,11 @@ const TRANSIENT = new Set(['EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE'])
  */
 export async function withRetries(operation, options = {}) {
   // `attempts: NaN` used to skip the loop entirely and then throw `undefined`.
-  const requested = Number(options.attempts ?? 4)
-  const attempts = Number.isFinite(requested) ? Math.max(1, Math.trunc(requested)) : 4
+  // Antivirus and competing readers can hold an existing file beyond 240 ms.
+  // Nine attempts cap the default Windows backoff at 1440 ms.
+  const fallback = (options.platform ?? process.platform) === 'win32' ? 9 : 4
+  const requested = Number(options.attempts ?? fallback)
+  const attempts = Number.isFinite(requested) ? Math.max(1, Math.trunc(requested)) : fallback
   const requestedDelay = Number(options.delayMs ?? 40)
   const delayMs = Number.isFinite(requestedDelay) ? Math.max(0, requestedDelay) : 40
   let lastError

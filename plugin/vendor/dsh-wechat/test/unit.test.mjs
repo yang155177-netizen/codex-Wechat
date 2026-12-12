@@ -858,3 +858,66 @@ test('media MIME types cover the common inbound formats', () => {
   assert.equal(mediaMime('/x/a.pdf'), 'application/pdf')
   assert.equal(mediaMime('/x/a.unknown'), 'application/octet-stream')
 })
+
+test('a failed rebind keeps the previous credential in memory and on disk', async () => {
+  const temp = await createTempStore()
+  const { store } = temp
+  const original = store.paths.credentials
+  try {
+    await store.saveCredentials('bot-a', { botToken: 'old' })
+    // A file cannot be the directory for the new credential. No real permissions change.
+    store.paths.credentials = join(original, 'impossible')
+    await assert.rejects(store.saveCredentials('bot-a', { botToken: 'new' }))
+    assert.equal(store.credentialsFor('bot-a').botToken, 'old')
+    store.paths.credentials = original
+    await store.setBotLabel('bot-a', 'recovered')
+    const disk = JSON.parse(await readFile(original, 'utf8'))
+    assert.equal(disk.bots['bot-a'].botToken, 'old')
+    assert.equal(disk.bots['bot-a'].label, 'recovered')
+  } finally {
+    store.paths.credentials = original
+    await temp.cleanup()
+  }
+})
+
+test('overlapping credential changes keep order and never persist an environment bot', async () => {
+  const temp = await createTempStore()
+  const { store } = temp
+  try {
+    await store.saveCredentials('temporary', { botToken: 'memory-only', source: 'env' })
+    await Promise.all([
+      store.saveCredentials('bot-a', { botToken: 'old' }),
+      store.setBotLabel('bot-a', 'primary'),
+      store.saveCredentials('bot-b', { botToken: 'other' }),
+      store.saveCredentials('bot-a', { botToken: 'new' }),
+      store.clearCredentials('bot-b'),
+    ])
+    assert.equal(store.credentialsFor('temporary').botToken, 'memory-only')
+    const raw = await readFile(store.paths.credentials, 'utf8')
+    assert.equal(raw.includes('memory-only'), false)
+    const disk = JSON.parse(raw)
+    assert.deepEqual(Object.keys(disk.bots), ['bot-a'])
+    assert.equal(disk.bots['bot-a'].label, 'primary')
+    assert.equal(disk.bots['bot-a'].botToken, 'new')
+    await store.clearCredentials('bot-a')
+    await assert.rejects(readFile(store.paths.credentials, 'utf8'), { code: 'ENOENT' })
+  } finally {
+    await temp.cleanup()
+  }
+})
+
+test('Windows sharing violations can outlast four attempts but still have a retry limit', async () => {
+  let calls = 0
+  const busy = Object.assign(new Error('busy'), { code: 'EPERM' })
+  const result = await withRetries(async () => {
+    if (++calls < 6) throw busy
+    return 'saved'
+  }, { platform: 'win32', delayMs: 0 })
+  assert.equal(result, 'saved')
+  calls = 0
+  await assert.rejects(withRetries(async () => {
+    calls++
+    throw busy
+  }, { platform: 'win32', delayMs: 0 }), { code: 'EPERM' })
+  assert.equal(calls, 9)
+})
