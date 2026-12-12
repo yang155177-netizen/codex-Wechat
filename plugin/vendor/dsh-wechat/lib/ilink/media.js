@@ -10,6 +10,7 @@
  */
 
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 
 import { ITEM_TYPE, MEDIA_TYPE, ILinkError } from './api.js'
@@ -173,12 +174,18 @@ export function mediaTypeFor(filePath, requested) {
 export async function uploadLocalFile(options) {
   const { client, filePath, toUserId } = options
   const maxBytes = options.maxBytes ?? 50 * 1024 * 1024
+  options.assertCurrent?.()
   const info = await stat(filePath)
   if (!info.isFile()) throw new ILinkError(`ilink: ${filePath} is not a regular file`)
   if (info.size > maxBytes) {
     throw new ILinkError(`ilink: ${filePath} is ${info.size} bytes, over the ${maxBytes}-byte limit`)
   }
+  options.assertCurrent?.()
   const plaintext = await readFile(filePath)
+  options.assertCurrent?.()
+  if (options.expectedSha256 && createHash('sha256').update(plaintext).digest('hex') !== options.expectedSha256) {
+    throw new ILinkError('待发文件内容已变化，已取消发送，请重新请求')
+  }
   const mediaType = mediaTypeFor(filePath, options.mediaType)
   const aesKeyHex = randomAesKeyHex()
   const fileKey = randomFileKey()
@@ -194,6 +201,7 @@ export async function uploadLocalFile(options) {
     aesKeyHex,
     noNeedThumb: true,
   })
+  options.assertCurrent?.()
   const encryptQueryParam = await client.uploadCdn({
     uploadParam,
     ...(uploadFullUrl ? { uploadFullUrl } : {}),

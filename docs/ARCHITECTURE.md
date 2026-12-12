@@ -1,4 +1,14 @@
-# 架构
+# 0.7 Node.js 架构
+
+微信 iLink 由 `plugin/vendor/dsh-wechat` 收发。它和本机管理页共用 `plugin/host/main.mjs` 创建的宿主。`codex-host.mjs` 关联聊天身份、任务、审批及工具调用。
+
+- 独立模式由 `rpc.mjs` 启动原生 Codex 子进程。共享模式由桌面启动转发程序，`desktop-proxy.mjs` 保留桌面主连接，`desktop-connection.mjs` 负责辅助连接和重连。
+- 微信绑定在本机保存。配置变化由 `config-reload.mjs` 校验，切换时暂停收件，等待已开始的工作完成。后端断开不自动重复提交任务。
+- 项目登记和历史读取见 `desktop-projects.mjs`、`catalog.mjs`。文件回传用 `outbound-file.mjs` 准备副本，桥接层检查接收人和内容摘要。
+
+详见 [共享模式](desktop-shared.md) 和 [安全说明](../SECURITY.md)。
+
+# 历史架构，以下仅适用于 0.5 Python 版
 
 ```text
 WeChat / iLink

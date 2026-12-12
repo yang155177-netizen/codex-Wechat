@@ -1639,6 +1639,20 @@ export class WechatBridge {
     return this.config.allowedUserIds.includes(target)
   }
 
+  // Capture routing identity before the owner sees an outbound-file approval.
+  prepareFileDelivery(origin, target, ownerSession) {
+    const originBot = this.#botOf(origin), targetBot = this.#botOf(target)
+    const session = this.store.sessionFor(origin)
+    const connected = bot => typeof this.store.isConnected === 'function' ? this.store.isConnected(bot) : this.connected
+    const validate = () => {
+      if (this.#botOf(origin) !== originBot || this.#botOf(target) !== targetBot || this.store.sessionFor(origin) !== session || !session || (ownerSession && session !== ownerSession) || !connected(originBot) || !connected(targetBot)) {
+        throw new Error('dsh-wechat: 微信连接或会话绑定已变化，已停止后续发送步骤；请确认接收情况后重试')
+      }
+    }
+    validate()
+    return validate
+  }
+
   /**
    * Upload and send one local file.
    * @param {string} conversationKey - destination conversation.
@@ -1651,8 +1665,10 @@ export class WechatBridge {
     // The caption travels inside the same queued task, so "说明 + 文件" cannot be split by
     // another send that happens to be issued in between.
     return this.#enqueueSend(conversationKey, async () => {
+      options.assertCurrent?.()
       if (options.caption) await this.#deliverNow(conversationKey, userId, String(options.caption))
-      return this.#deliverFileNow(conversationKey, userId, filePath)
+      options.assertCurrent?.()
+      return this.#deliverFileNow(conversationKey, userId, filePath, options)
     })
   }
 
@@ -1663,7 +1679,7 @@ export class WechatBridge {
    * @param {string} filePath - local file to send.
    * @returns {Promise<{name: string, size: number, mediaType: number}>} what was sent.
    */
-  async #deliverFileNow(conversationKey, userId, filePath) {
+  async #deliverFileNow(conversationKey, userId, filePath, options = {}) {
     // The state directory holds the bot credential; a prompt-injected agent must
     // not be able to post it into a chat.
     // Resolve through the *directory*: the file may not exist yet, and both sides
@@ -1671,6 +1687,7 @@ export class WechatBridge {
     // macOS, so comparing a resolved root against an unresolved path is useless).
     const root = await resolveReal(this.store.paths.root)
     const resolved = await resolveReal(String(filePath))
+    options.assertCurrent?.()
     if (isInsideDirectory(root, resolved)) {
       throw new Error(`dsh-wechat: 拒绝发送状态目录内的文件（含机器人凭据）：${resolved}`)
     }
@@ -1681,6 +1698,8 @@ export class WechatBridge {
       result = await uploadLocalFile({
         client: this.#clientFor(this.#botOf(conversationKey)),
         filePath: resolved,
+        assertCurrent: options.assertCurrent,
+        expectedSha256: options.expectedSha256,
         toUserId: userId,
         maxBytes: this.config.media.maxOutboundBytes,
         ...(this.config.media.uploadTimeoutMs ? { uploadTimeoutMs: this.config.media.uploadTimeoutMs } : {}),
@@ -1699,6 +1718,7 @@ export class WechatBridge {
       // The tool result carries the hint too: the model decides whether to retry as a file.
       throw hint ? new Error(`${detail}\n💡 ${hint}`) : error
     }
+    options.assertCurrent?.()
     const botId = this.#botOf(conversationKey)
     await this.#clientFor(botId).sendMessage({
       toUserId: userId,

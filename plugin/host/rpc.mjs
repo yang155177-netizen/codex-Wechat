@@ -109,7 +109,7 @@ export class CodexRpc {
       // Diagnostics can contain user data. Drain and discard; retain no raw stderr.
       child.stderr.on('data', data => { this.stderrBytes = Math.min(4 * 1024 * 1024, this.stderrBytes + data.length) })
       child.stderr.on('error', () => {})
-      await this._request('initialize', {clientInfo: {name: 'codex_wechat', version: '0.6.0'},
+      await this._request('initialize', {clientInfo: {name: 'codex_wechat', version: '0.7.0'},
         capabilities: {experimentalApi: true}}, {timeoutMs: 30_000})
       this._send({method: 'initialized'})
       this.ready = true

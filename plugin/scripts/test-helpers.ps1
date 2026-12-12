@@ -15,6 +15,11 @@ function Read-TestDirectoryAcl([string]$Directory) {
 }
 
 $nodePath = 'C:\Program Files\nodejs\node.exe'
+$oldCli = 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.1.0_x64__2p2nqsd0c76g0\app\resources\codex.exe'
+Assert-Plugin (Test-PluginPackagedCli $oldCli) 'Versioned official Codex path missed'
+foreach ($custom in @('D:\custom\codex.exe', ($oldCli + '.bak'), $oldCli.Replace('OpenAI.Codex_', 'Other.Codex_'), $oldCli.Replace('2p2nqsd0c76g0','otherpublisher'))) {
+    Assert-Plugin (-not (Test-PluginPackagedCli $custom)) 'Custom executable mistaken for desktop installation'
+}
 $mainPath = 'C:\Demo Project\plugin\host\main.mjs'
 $configFile = 'C:\Private\config.json'
 $fake = [pscustomobject]@{ ExecutablePath=$nodePath; CommandLine=('"{0}" "{1}" --config "{2}"' -f $nodePath,$mainPath,$configFile) }

@@ -91,7 +91,7 @@ export function registerDesktopMcp(ctx,host,_web,{maxCalls=256}={}){
       if(!active||host.closed||res.destroyed)throw Error('Bridge closed');
       const reply=result=>{const body={jsonrpc:'2.0',id,result};if(Buffer.byteLength(JSON.stringify(body))>MAX_RESULT)error(200,id,-32603,'Result exceeds size limit');else send(200,body);};
       if(!active)throw Error('Bridge closed');
-      if(method==='initialize'){reply({protocolVersion:MCP_VERSIONS.includes(params.protocolVersion)?params.protocolVersion:MCP_VERSIONS.at(-1),capabilities:{tools:{listChanged:false}},serverInfo:{name:'codex-wechat-desktop',version:'0.6.0'}});return;}
+      if(method==='initialize'){reply({protocolVersion:MCP_VERSIONS.includes(params.protocolVersion)?params.protocolVersion:MCP_VERSIONS.at(-1),capabilities:{tools:{listChanged:false}},serverInfo:{name:'codex-wechat-desktop',version:'0.7.0'}});return;}
       if(method==='ping'){reply({});return;}
       if(method==='tools/list'){reply({tools:[...host.tools.values()].map(tool=>({name:tool.name,description:tool.description??'',inputSchema:tool.parameters??{type:'object',properties:{}}}))});return;}
       if(method!=='tools/call'){error(200,id,-32601,'Method unsupported');return;}

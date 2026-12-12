@@ -18,9 +18,13 @@ test('shared offline startup keeps a persisted followed chat and restores subscr
   f.catalog.threads=options=>options?.archived?[]:[{id:'native',cwd:f.cwd,title:'Followed'}];
   const app=await createApplication({...f.config,wechat:{autoLogin:false,logLevel:'silent'}},{rpc:f.rpc,catalog:f.catalog});t.after(()=>app.close());
   assert.equal(app.host.available,false);assert.equal(app.host.tools.has('wechat_chat_info'),true);
+  const settings=async()=>JSON.parse((await call(app,'/api/settings',{headers:{Authorization:'Bearer '+app.web.token}})).text);
+  assert.equal((await settings()).sharedDesktop,true);
+  assert.equal((await settings()).backendReady,false);
   assert.equal((await call(app,'/dsh-wechat/api/status',{headers:{Authorization:'Bearer '+app.web.token}})).status,200);
   f.rpc.ready=true;f.rpc.generation++;await reconnect({generation:f.rpc.generation});
   for(let i=0;i<20&&!app.host.live.has('native');i++)await tick();
+  assert.equal((await settings()).backendReady,true);
   assert.equal(app.host.live.has('native'),true);assert.equal(f.calls.some(c=>['thread/start','turn/start'].includes(c.method)),false);
   const stored=JSON.parse(fs.readFileSync(path.join(f.stateDir,'wechat','state.json'),'utf8'));assert.equal(stored.sessions['p2p:fixture'],'native');
 });

@@ -165,3 +165,14 @@ independent mode retains its existing scope notice.
   Shared startup while the desktop is offline keeps WeChat and the local page
   available. A later backend-ready event restores subscriptions; missing chats
   produce visible errors without changing bindings or blocking healthy chats.
+
+## 0.7 – file delivery
+
+- The host-only file delivery hook binds the initiating session and destination
+  before approval. The model cannot supply the hook or the expected digest.
+- The bridge checks the binding and cancellation before queued sends, between
+  upload steps and before the final message. The uploader verifies the SHA-256
+  of the bytes it encrypts against the prepared snapshot.
+- Private paths stay blocked. Files outside the project and received media
+  require a separate one-time grant. An upload already accepted by the server
+  cannot be recalled by cancelling the remaining steps.

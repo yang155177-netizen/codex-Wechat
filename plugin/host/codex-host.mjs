@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, realpathSync, lstatSync } from 'node:fs'
 import path from 'node:path'
+import { prepareOutboundFile, outboundPreview, waitForApproval } from './outbound-file.mjs'
 import { ChildThreads } from './child-threads.mjs'
 import { PluginTransition } from './plugin-transition.mjs'
 import { formatApprovalPreview, selectApprovalDecision } from './approval-preview.mjs'
@@ -14,9 +15,10 @@ const message=text=>({role:'assistant',content:[{type:'text',text}]})
 const BRIDGE_GUIDANCE='通过本地页面或微信服务用户。需要等待用户回答时优先使用 wechat_ask_user 工具；文件回传使用 wechat_send_file。所有执行仍遵循当前原生权限和审批。'
 
 export class CodexHost {
-  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),maxOutboundBytes=50*1024*1024,defaultModel=null,defaultPermission='read-only',web=null,desktopProjects=null}) {
+  constructor(ctx,{rpc,catalog,stateDir,mediaDir=path.join(stateDir,'wechat','media'),maxOutboundBytes=50*1024*1024,privateRoots=[],defaultModel=null,defaultPermission='read-only',web=null,desktopProjects=null}) {
     this.ctx=ctx;this.rpc=rpc;this.shared=rpc.ownsBackend===false;this.catalog=catalog;this.stateDir=stateDir
     this.mediaDir=path.resolve(mediaDir)
+    this.privateRoots=privateRoots.map(root=>path.resolve(root))
     if(!Number.isSafeInteger(maxOutboundBytes)||maxOutboundBytes<1)throw Error('Invalid outbound file limit')
     this.maxOutboundBytes=maxOutboundBytes
     this.desktopProjects=desktopProjects
@@ -64,7 +66,7 @@ export class CodexHost {
     ctx.set('hostApi',{
       registerProject:({path:directory,title})=>{this.requirePluginReady();return this.registerWorkspace(directory,title)},
       projects:()=>ctx.get('workspaceRegistry').list(),chats:cwd=>this.threadRows().filter(t=>!cwd||normalize(t.cwd)===normalize(cwd)),
-      history:id=>this.history(id),settings:()=>({configuration:ctx.get('configReload')?.status,sharedDesktop:this.shared,model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
+      history:id=>this.history(id),settings:()=>({configuration:ctx.get('configReload')?.status,sharedDesktop:this.shared,backendReady:this.available&&!this.closed,model:this.shared?'由桌面端管理':this.defaultModel,models:this.shared?[]:this.models,defaultPermission:this.shared?'由桌面端管理':this.defaultPermission,
         desktopConcurrency:this.shared?(this.available?'已连接桌面共享后端；现有聊天保留桌面设置，文件回传需启用桌面微信工具。':'等待桌面共享连接；请通过共享启动入口打开桌面。断开期间不接收新任务，旧操作不会自动重发。'):'仅本组件页面与微信共享实时状态；恢复外部桌面聊天前须让原客户端空闲。'}),
       send:args=>this.sendFromWeb(args),stop:async id=>{const a=this.live.get(id);if(!a)throw Error('Unknown session');await a.cancel();return {ok:true}},
     })
@@ -515,17 +517,28 @@ export class CodexHost {
     const agent=this.live.get(id);if(!agent?.active||agent.active.cancelled||agent.active.abort.signal.aborted)throw Error('Tool request outside active turn')
     const tool=this.tools.get(name);if(!tool)throw Error('Unknown tool')
     if(name==='wechat_send_file'){
-      const given=path.resolve(String(args.path)),file=realpathSync(given),root=realpathSync(this.saved[id].cwd),media=this.mediaDir
-      const rel=path.relative(root,file),mediaRel=path.relative(media,file)
-      if((rel.startsWith('..')||path.isAbsolute(rel))&&(mediaRel.startsWith('..')||path.isAbsolute(mediaRel)))throw Error('只能发送当前项目或已接收附件中的文件')
-      const privateNames=new Set(['.git','.codex','.ssh','.aws','.azure','.kube','.gnupg','.npmrc','.pypirc','.netrc','_netrc','config.toml','auth.json','credentials.json','credentials','id_rsa','id_ed25519'])
-      const tail=/^[a-z]:/i.test(file)?file.slice(2):file
-      if(tail.includes(':')||file.split(/[\\/]/).some(part=>privateNames.has(part.toLowerCase())||part.toLowerCase().startsWith('.env')||/\.(?:pem|key|pfx|p12|keystore)$/i.test(part)))throw Error('拒绝发送凭据或私有配置')
-      const stat=lstatSync(given);if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1||stat.size>this.maxOutboundBytes||normalize(given)!==normalize(file))throw Error('Invalid output file')
-      const snapshot=readFileSync(file);if(snapshot.length>this.maxOutboundBytes)throw Error('Invalid output file size')
-      const folder=path.join(this.stateDir,'outbound',randomUUID());mkdirSync(folder,{recursive:true,mode:0o700})
-      const frozen=path.join(folder,path.basename(file));writeFileSync(frozen,snapshot,{mode:0o600})
-      args={...args,path:frozen}
+      args={...args}
+      const active=agent.active,epoch=this.connectionEpoch,abort=new AbortController()
+      const combined=AbortSignal.any([active.abort.signal,...(signal?[signal]:[]),abort.signal])
+      const assertCurrent=()=>{if(this.closed||!this.available||combined.aborted||this.live.get(id)!==agent||agent.active!==active||active.cancelled||this.connectionEpoch!==epoch)throw Error('Tool call cancelled or outside active turn')}
+      assertCurrent()
+      const file=prepareOutboundFile({given:args.path,project:this.saved[id].cwd,mediaDir:this.mediaDir,stateDir:this.stateDir,privateRoots:this.privateRoots,maxBytes:this.maxOutboundBytes})
+      const key=Symbol('outbound-file'),record={agent,abort};this.pendingRequests.set(key,record)
+      try{
+        // Trusted tool hook captures the bridge destination before any approval wait.
+        const delivery=this.initiator.run(agent,()=>tool.prepareDelivery?.({...args},{assertCurrent,expectedSha256:file.sha256}))
+        if(file.outside){
+          const destination=args.toUserId?String(args.toUserId):'当前绑定的微信会话'+(delivery?.destination?'（'+delivery.destination+'）':'')
+          const preview=outboundPreview(file,destination)
+          const request={agent,toolName:'发送项目外文件（仅本次）',reason:preview,displayReason:preview,signal:combined}
+          const answer=await waitForApproval(this.ctx.waterfall('approval/request',request,()=>typeof this.web?.interaction==='function'?this.web.interaction({...request,kind:'approval'}):Promise.resolve('cancelled')),combined)
+          assertCurrent()
+          if(answer!=='allowed-once')throw Error('项目外文件发送未获本次批准；已取消（需要可用的审批入口）')
+        }
+        assertCurrent()
+        const frozenArgs={...args,path:file.path}
+        return await this.toolSignals.run(combined,()=>this.initiator.run(agent,()=>delivery?delivery.execute(frozenArgs):tool.execute(frozenArgs)))
+      }finally{abort.abort();this.pendingRequests.delete(key);file.cleanup()}
     }
     return this.toolSignals.run(signal,()=>this.initiator.run(agent,()=>tool.execute(args)))
   }

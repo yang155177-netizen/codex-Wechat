@@ -42,6 +42,7 @@ try {
                 if (Test-Path -LiteralPath $candidate -PathType Leaf) { $CodexExe = $candidate }
             }
         }
+        if (-not $CodexExe) { $CodexExe = Get-PluginPackagedCli }
         if (-not $CodexExe -or -not (Test-Path -LiteralPath $CodexExe -PathType Leaf) -or [IO.Path]::GetExtension($CodexExe) -ne '.exe') {
             throw '请用 -CodexExe 指定已安装的原生 codex.exe 完整路径；不能使用 codex.cmd。'
         }
@@ -81,6 +82,12 @@ try {
     switch ($Action) {
         'start' {
             if ($running) { Write-Output '服务已经运行。用 open-page 打开私人页面。'; break }
+            if (-not $NoWechat) {
+                . (Join-Path $PSScriptRoot 'shared-start-helpers.ps1')
+                if ((Test-PluginWechatEnabled $settings) -and (Test-OtherWeixinService (Get-CimInstance Win32_Process -Filter "Name='node.exe'"))) {
+                    throw '检测到其他微信接收服务。请先核实并停止冲突服务，或使用 start -NoWechat 仅启动网页。'
+                }
+            }
             $protectedPaths = @()
             if ($settings.PSObject.Properties['codexHome']) { $protectedPaths += $settings.codexHome }
             if ($settings.PSObject.Properties['projects']) { foreach ($project in $settings.projects) { $protectedPaths += $project.path } }
@@ -88,6 +95,14 @@ try {
             $logDir = Join-Path $runtimeState 'logs'; Protect-PluginDirectory $logDir -ForbiddenDirectories $protectedPaths
             if (-not (Test-Path -LiteralPath $mainFile -PathType Leaf)) { throw '缺少宿主入口文件，请使用完整发行包。' }
             $arguments = (ConvertTo-PluginArgument $mainFile) + ' --config ' + (ConvertTo-PluginArgument $ConfigPath)
+            if (-not $settings.PSObject.Properties['desktopRuntimeDir'] -and -not $settings.PSObject.Properties['desktopRuntimePath'] -and
+                $settings.PSObject.Properties['executable'] -and (Test-PluginPackagedCli $settings.executable) -and
+                -not (Test-Path -LiteralPath $settings.executable -PathType Leaf)) {
+                $currentCli = Get-PluginPackagedCli
+                if (-not $currentCli) { throw '桌面程序已更新或移除，未找到可用的 Codex。请检查安装。' }
+                $arguments += ' --native-exe ' + (ConvertTo-PluginArgument $currentCli)
+                Write-Output '检测到 Codex 桌面更新，本次启动将使用已安装的新版本。'
+            }
             if ($NoWechat) { $arguments += ' --no-wechat' }
             # Keep ShellExecute enabled: PS5 redirection makes the background child
             # inherit captured parent pipe handles, so callers can wait forever for

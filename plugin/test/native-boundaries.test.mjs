@@ -120,7 +120,7 @@ test('configured media directory supports image input and frozen attachment retu
   assert.notEqual(delivered,file)
   const outside=path.join(directory,'outside.png');await writeFile(outside,'outside')
   assert.throws(()=>host.imageInputs([{type:2,path:outside}]),/图片/)
-  await assert.rejects(host.callTool(agent.id,'wechat_send_file',{path:outside}),/只能发送/)
+  await assert.rejects(host.callTool(agent.id,'wechat_send_file',{path:outside}),/批准|审批/)
 })
 
 test('cancellation blocks both tools and further approval responses',async t=>{

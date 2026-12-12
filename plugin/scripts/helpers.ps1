@@ -6,6 +6,20 @@ function Get-PluginDefaultConfig {
     return Join-Path (Join-Path $env:LOCALAPPDATA 'Codex-Wechat-Plugin') 'config.json'
 }
 
+function Test-PluginPackagedCli([string]$Path) {
+    return $Path -match '^[A-Z]:\\Program Files\\WindowsApps\\OpenAI\.Codex_\d+(?:\.\d+){3}_(?:x64|arm64)__2p2nqsd0c76g0\\app\\resources\\codex\.exe$'
+}
+
+function Get-PluginPackagedCli {
+    $package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop |
+        Where-Object { $_.PackageFamilyName -eq 'OpenAI.Codex_2p2nqsd0c76g0' } |
+        Sort-Object Version -Descending | Select-Object -First 1
+    if ($package) {
+        $file = Join-Path $package.InstallLocation 'app\resources\codex.exe'
+        if (Test-Path -LiteralPath $file -PathType Leaf) { return $file }
+    }
+}
+
 function ConvertTo-PluginArgument([string]$Value) {
     # These arguments are filesystem paths. Windows filenames cannot contain quotes.
     if ($Value.Contains('"') -or $Value.Contains("`r") -or $Value.Contains("`n")) {

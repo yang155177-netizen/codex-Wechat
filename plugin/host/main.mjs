@@ -18,7 +18,7 @@ import { apply } from '../vendor/dsh-wechat/lib/index.js'
 import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
 import { normalizeConfig as normalizeWechatConfig } from '../vendor/dsh-wechat/lib/config.js'
 
-export const VERSION='0.6.0'
+export const VERSION='0.7.0'
 const outboundLimit=config=>config.wechat?.media?.maxOutboundBytes??50*1024*1024
 export function defaultStateDir(){return path.join(process.env.LOCALAPPDATA??path.join(homedir(),'.local','state'),'codex-Wechat-Plugin')}
 export function resolveConfig(input={}){
@@ -88,7 +88,7 @@ export async function createApplication(input={},dependencies={}){
   try{
     const catalog=dependencies.catalog??new CodexCatalog({codexHome:config.codexHome,stateDir:config.stateDir})
     for(const project of config.projects??[])catalog.registerWorkspace(project.path,project.title)
-    const rpc=dependencies.rpc??(config.desktopRuntimeDir?new DesktopConnection({runtimeDir:config.desktopRuntimeDir}):config.desktopRuntimePath?new DesktopConnection({runtimePath:config.desktopRuntimePath}):new CodexRpc({executable:config.executable,codexHome:config.codexHome,cwd:config.stateDir,model:config.model,httpOnly:config.httpOnly===true}))
+    const rpc=dependencies.rpc??(config.desktopRuntimeDir?new DesktopConnection({runtimeDir:config.desktopRuntimeDir}):config.desktopRuntimePath?new DesktopConnection({runtimePath:config.desktopRuntimePath}):new CodexRpc({executable:dependencies.executableOverride??config.executable,codexHome:config.codexHome,cwd:config.stateDir,model:config.model,httpOnly:config.httpOnly===true}))
     await web.start()
     ctx.get('webServer').register({kind:'prefix',path:'/api/shutdown',handler:async(req,res)=>{
       if(req.method!=='POST'){res.writeHead(405);res.end();return}
@@ -98,7 +98,7 @@ export async function createApplication(input={},dependencies={}){
     const desktopProjects=rpc.ownsBackend===false?new DesktopProjects({catalog,getConnection:()=>({
       ready:rpc.ready,generation:rpc.generation??0,...(rpc.current?.desktopLaunch??rpc.desktopLaunch??{}),
     })}):null
-    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,maxOutboundBytes:outboundLimit(config),defaultModel:config.model,defaultPermission:config.defaultPermission,web,desktopProjects})
+    host=new CodexHost(ctx,{rpc,catalog,stateDir:config.stateDir,mediaDir:config.mediaDir,maxOutboundBytes:outboundLimit(config),privateRoots:[config.codexHome,...(dependencies.configFile?[path.dirname(path.resolve(dependencies.configFile))]:[])],defaultModel:config.model,defaultPermission:config.defaultPermission,web,desktopProjects})
     unregister=registerMcp(ctx,host,web)
     if(host.shared)unregisterDesktop=registerDesktopMcp(ctx,host,web)
     ctx.get('tools').register({name:'wechat_ask_user',description:'Ask the owner a concise question with optional choices; wait for the answer in WeChat or the local page.',
@@ -149,12 +149,13 @@ export async function createApplication(input={},dependencies={}){
 }
 
 async function main(){
-  const args=process.argv.slice(2);let file,noWechat=false,check=false
+  const args=process.argv.slice(2);let file,executableOverride,noWechat=false,check=false
   for(let i=0;i<args.length;i++){
     if(args[i]==='--config'&&args[i+1])file=path.resolve(args[++i])
+    else if(args[i]==='--native-exe'&&path.isAbsolute(args[i+1]??''))executableOverride=args[++i]
     else if(args[i]==='--no-wechat')noWechat=true
     else if(args[i]==='--check')check=true
-    else throw Error('用法：node host/main.mjs [--config 完整配置路径] [--no-wechat] [--check]')
+    else throw Error('用法：node host/main.mjs [--config 完整配置路径] [--native-exe 完整路径] [--no-wechat] [--check]')
   }
   const defaultFile=path.join(defaultStateDir(),'config.json')
   const configFile=file??defaultFile
@@ -170,7 +171,7 @@ async function main(){
     }catch{}}
     for(const level of ['log','warn','error']){const original=console[level].bind(console);console[level]=(...values)=>{log(level,values);original(...values)}}
   }
-  const app=await createApplication(input,check?{}:{configFile,forceNoWechat:noWechat})
+  const app=await createApplication(input,{executableOverride,...(check?{}:{configFile,forceNoWechat:noWechat})})
   console.log(`codex-Wechat ${VERSION} 已启动：${app.web.origin}。请用 scripts/open-page.ps1 打开已认证页面。`)
   if(check){const ready=app.host.available!==false;console.log(ready?'Codex 连接检查通过；未启动微信接收、未运行模型任务。':'桌面共享连接尚未就绪；请从共享启动入口打开桌面端。');await app.close();if(!ready)process.exitCode=1;return}
   let stopping=false

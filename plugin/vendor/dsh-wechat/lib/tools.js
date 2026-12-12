@@ -102,6 +102,33 @@ export function createWechatTools(options) {
       additionalProperties: false,
     },
     output: { schema: { type: 'string' }, render: (_args, value) => textOutput(value) },
+    // Host-only hook: not exposed in the model's parameter schema.
+    prepareDelivery(args, { assertCurrent = () => {}, expectedSha256 } = {}) {
+      const owner = requireCurrent()
+      const target = resolveTarget(owner, args.toUserId)
+      const validateBridge = bridge.prepareFileDelivery(owner.conversationKey, target, owner.agent.session?.id ?? owner.agent.id)
+      const validate = () => {
+        assertCurrent()
+        validateBridge()
+        const now = requireCurrent()
+        if (now.agent !== owner.agent || now.conversationKey !== owner.conversationKey || resolveTarget(now, args.toUserId) !== target) {
+          throw new Error('dsh-wechat: 文件审批期间微信绑定或目标已变化，请重新请求')
+        }
+      }
+      validate()
+      return {
+        destination: target,
+        execute: async (frozenArgs) => {
+          validate()
+          const result = await bridge.deliverFile(target, String(frozenArgs.path), {
+            ...(args.caption ? { caption: String(args.caption) } : {}),
+            assertCurrent: validate,
+            expectedSha256,
+          })
+          return `已发送文件「${result.name}」（${result.size} 字节，${result.mediaType === 1 ? '图片' : '文件'}）到 ${target}`
+        },
+      }
+    },
     async execute(args) {
       const current = requireCurrent()
       const target = resolveTarget(current, args.toUserId)

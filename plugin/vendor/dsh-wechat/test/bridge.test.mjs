@@ -3532,3 +3532,20 @@ test('ten segments are accepted as one message', async () => {
     await env.cleanup()
   }
 })
+
+test('frozen file route rejects a stale owner, unbinding, disconnection and bot changes', async () => {
+  const env = await setup()
+  try {
+    const chat='p2p:user@im.wechat'
+    await env.store.setSession(chat,'owner')
+    env.bridge.setConnected(true,'bot-a')
+    const guard=env.bridge.prepareFileDelivery(chat,chat,'owner')
+    guard()
+    assert.throws(()=>env.bridge.prepareFileDelivery(chat,chat,'other'),/绑定/)
+    env.bridge.setConnected(false,'bot-a');assert.throws(guard,/连接/)
+    env.bridge.setConnected(true,'bot-a');guard()
+    await env.store.setSession(chat,'other');assert.throws(guard,/绑定/)
+    await env.store.setSession(chat,'owner');guard()
+    env.bridge.setConnected(true,'bot-b');assert.throws(guard,/连接|绑定/)
+  } finally { await env.cleanup() }
+})
