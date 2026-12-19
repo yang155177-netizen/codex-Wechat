@@ -101,3 +101,26 @@ test('abort events, expiry and question schema invalidate only the intended inte
   assert.equal(host.answer('question', { answers: [{ id: 'q', selected: ['A'] }] }), true);
   assert.deepEqual(await result, { answers: [{ id: 'q', selected: ['A'] }] });
 });
+
+test('project-scoped chat requests retain both native project and directory', async t => {
+  const { ctx, call, auth: headers } = await setup(t);
+  const api = ctx.get('hostApi');
+  api.projects = async () => [
+    { nativeProjectId:'p1', path:'/shared' }, { nativeProjectId:'p2', path:'/shared' },
+    { nativeProjectId:'p2', path:'/second' },
+  ];
+  api.chats = async cwd => [
+    { id:'a', nativeProjectId:'p1', cwd }, { id:'b', nativeProjectId:'p2', cwd }, { id:'old', cwd },
+  ];
+  const selected = await call('/api/chats?cwd=/shared&nativeProjectId=p2', { headers });
+  assert.equal(selected.status, 200);
+  assert.deepEqual(JSON.parse(selected.text), [
+    { id:'b', nativeProjectId:'p2', cwd:'/shared' }, { id:'old', cwd:'/shared', unassigned:true },
+  ]);
+  const body = {cwd:'/shared', nativeProjectId:'p2', text:'new message'};
+  const send = data => call('/api/chat', { method:'POST', headers, body:JSON.stringify(data) });
+  assert.deepEqual(JSON.parse((await send(body)).text), body);
+  assert.equal((await send({...body, nativeProjectId:15})).status, 400);
+  assert.equal((await call('/api/chats?cwd=/second&nativeProjectId=p1', { headers })).status, 409);
+  assert.equal((await call('/api/chats?nativeProjectId=p1', { headers })).status, 400);
+});

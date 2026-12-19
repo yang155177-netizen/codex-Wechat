@@ -10,7 +10,7 @@
  */
 
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 
 import { ITEM_TYPE, MEDIA_TYPE, ILinkError } from './api.js'
@@ -145,9 +145,9 @@ export async function downloadInboundItem(options) {
   // Attachments arrive from a chat and can be personal: keep the directory and
   // the file owner-only instead of relying on the process umask.
   await mkdir(dir, { recursive: true, mode: 0o700 })
-  const target = path.join(dir, `${Date.now()}-${name}`)
-  await writeFile(target, plaintext, { mode: 0o600 })
-  return { path: target, name, size: plaintext.length, type }
+  const target = path.join(dir, `${Date.now()}-${randomUUID()}-${name}`)
+  await writeFile(target, plaintext, { mode: 0o600, flag:'wx' })
+  return { path: target, name, size: plaintext.length, type, ...(decrypted ? {} : {decrypted:false}) }
 }
 
 /**

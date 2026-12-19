@@ -117,3 +117,32 @@ export function selectApprovalDecision(answer, availableDecisions) {
   if (answer === 'rejected' && decisions.includes('decline')) return 'decline';
   return 'cancel';
 }
+
+// Only the known tool and exact schema get a destination label. Every field
+// remains visible even before opening the original JSON. Treat captions as data.
+export function describeNativeOperation(server, tool, args) {
+  const simple = value => typeof value === 'string' && !/[\p{Cc}\p{Cf}\u2028\u2029]/u.test(value)
+  const entries = Object.entries(args)
+  if (!simple(server) || !simple(tool) || entries.length > 24) return undefined
+  const file = server === 'codex_wechat_desktop' && tool === 'wechat_send_file' &&
+    hasText(args.path) && entries.every(([k,v]) => ['path','caption','toUserId'].includes(k) && simple(v))
+  const action = !file ? '调用工具' : Object.hasOwn(args,'toUserId') ?
+    '⚠ 发送文件到指定微信账号，请核对收件人' : '发送文件到当前微信会话'
+  // WeChat scrolls fenced blocks sideways. Let plain filenames and paths wrap.
+  // Keep free-form or Markdown-sensitive data in the literal block below.
+  if (file && entries.length === 1 && /^[\p{L}\p{N} :_.()（）\\/-]+$/u.test(args.path)) {
+    const name = args.path.split(/[\\/]/).at(-1)
+    if (name) return [
+      action + '（仅本次）', '文件 · ' + name, '路径 · ' + args.path,
+      '服务 · ' + server, '工具 · ' + tool,
+    ].join('\n')
+  }
+  const fields = file ? [
+    ...(Object.hasOwn(args,'toUserId') ? ['收件人 (toUserId)　' + JSON.stringify(args.toUserId)] : []),
+    '文件路径 (path)　' + args.path,
+    ...(Object.hasOwn(args,'caption') ? ['附言 (caption)　' + JSON.stringify(args.caption)] : []),
+  ] : entries.map(([k,v]) => JSON.stringify(k) + '　' + JSON.stringify(v))
+  return action + '（仅本次）\n' + block([
+    '服务　' + server, '工具　' + tool, ...(fields.length ? fields : ['无参数']),
+  ].join('\n'))
+}

@@ -6,8 +6,9 @@ import path from 'node:path'
 import { prepareOutboundFile, outboundPreview, waitForApproval } from './outbound-file.mjs'
 import { ChildThreads } from './child-threads.mjs'
 import { PluginTransition } from './plugin-transition.mjs'
-import { formatApprovalPreview, selectApprovalDecision } from './approval-preview.mjs'
+import { describeNativeOperation, formatApprovalPreview, selectApprovalDecision } from './approval-preview.mjs'
 import { windowsPatchGuidance, visibleUserText, visibleChatTitle } from './tool-guidance.mjs'
+import { WechatNavigation } from './wechat-navigation.mjs'
 
 const MODES=['read-only','workspace-write','danger-full-access']
 const normalize=p=>{const resolved=path.resolve(String(p).replace(/^\\\\\?\\UNC\\/i,'\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i,'' ));return process.platform==='win32'?resolved.toLowerCase():resolved}
@@ -24,6 +25,8 @@ export class CodexHost {
     this.desktopProjects=desktopProjects
     this.defaultModel=defaultModel;this.defaultPermission=defaultPermission;this.web=web
     this.live=new Map();this.tools=new Map();this.initiator=new AsyncLocalStorage();this.toolSignals=new AsyncLocalStorage();this.models=[]
+    this.inputOrigins = new WeakMap()
+    this.inputGuards = new WeakMap()
     this.pendingRequests=new Map();this.provisioning=new Map();this.resuming=new Map();this.retiredTurns=new Set();this.serial=0;this.closed=false
     this.available=!rpc.reconnecting;this.connectionEpoch=0
     this.nativeRequests=new Map()
@@ -38,6 +41,7 @@ export class CodexHost {
   persist(){const temp=this.statePath+'.tmp';writeFileSync(temp,JSON.stringify(this.saved),{mode:0o600});renameSync(temp,this.statePath)}
   installServices(){
     const ctx=this.ctx,host=this
+    ctx.set('createWechatNavigation', bridge => new WechatNavigation(host, bridge))
     ctx.set('backendCapabilities',{settingsManagedByDesktop:this.shared,sharedSettings:this.shared,get available(){return host.available&&!host.closed}})
     if(this.shared)ctx.set('sharedSettings',{current:id=>this.sharedChoices.get(id)??null,read:id=>this.readSharedSettings(id),update:(id,patch)=>this.updateSharedSettings(id,patch)})
     ctx.set('agents',{create:args=>this.create(args),resume:args=>this.resume(args),get:id=>this.live.get(id),
@@ -45,14 +49,22 @@ export class CodexHost {
     ctx.set('sessions',{get:id=>this.live.get(id)?.session,list:()=>[...this.live.values()].map(a=>a.session)})
     ctx.set('tools',{register:tool=>{if(this.tools.has(tool.name))throw Error('Duplicate tool');this.tools.set(tool.name,tool);return()=>this.tools.delete(tool.name)}})
     ctx.set('workspaceRegistry',{
-      list:()=>this.catalog.listWorkspaces().map(p=>({...p,sessionIds:this.threadRows().filter(t=>normalize(t.cwd)===normalize(p.path)).map(t=>t.id)})),
+      list:()=>{
+        const rows=this.threadRows()
+        return this.catalog.listWorkspaces().map(p=>({...p,sessionIds:rows.filter(t=>
+          normalize(t.cwd)===normalize(p.path)&&(!t.nativeProjectId||p.nativeProjectId===t.nativeProjectId)
+        ).map(t=>t.id)}))
+      },
       create:(p,title)=>this.registerWorkspace(p,title),
       get archivedSessionIds(){const ids=host.catalog.threads({archived:true}).map(t=>t.id);return [...ids,...Object.entries(host.saved).filter(([,s])=>ids.includes(s.nativeId)).map(([id])=>id)]},
     })
     ctx.set('sessionQuery',{
       listSessions:async()=>this.threadRows().map(t=>({header:{...t,id:t.id}})),
       readTitle:async id=>this.threadRows().find(t=>t.id===id)?.title??null,
-      readTitleSnapshots:async ids=>ids.map(id=>({status:'fulfilled',value:{title:this.threadRows().find(t=>t.id===id)?.title??null}})),
+      readTitleSnapshots:async ids=>{
+        const titles=new Map(this.threadRows().map(t=>[t.id,t.title]))
+        return ids.map(id=>({status:'fulfilled',value:{title:titles.get(id)??null}}))
+      },
       readSession:async id=>({events:this.history(id).map(m=>({type:m.role+'/message',data:{source:{kind:'user'},message:{role:m.role,source:{kind:'user'},content:[{type:'text',text:m.text}]}}}))}),
     })
     ctx.set('sessionTitle',{get:session=>this.threadRows().find(t=>t.id===session?.id)?.title})
@@ -62,7 +74,7 @@ export class CodexHost {
       resolveModel:async(_provider,id)=>{const m=this.models.find(x=>(x.model??x.id)===id);return {reasoning:{efforts:(m?.supportedReasoningEfforts??[]).map(e=>({id:e.reasoningEffort,name:e.description})),defaultEffort:m?.defaultReasoningEffort}}}})
     ctx.set('permissionPresets',{names:MODES,catalog:()=>({options:MODES.map(value=>({value}))}),
       current:s=>this.shared?this.sharedPermission(s.id):this.saved[s.id]?.permission??this.defaultPermission,
-      set:(s,name)=>{if(this.shared){if(!MODES.includes(name))throw Error('Invalid permission mode');return this.updateSharedSettings(s.id,{permissions:name==='workspace-write'?':workspace':name==='read-only'?':read-only':':danger-full-access',approvalPolicy:name==='danger-full-access'?'never':'on-request',approvalsReviewer:'user'})};if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');if(this.live.get(s.id)?.active)throw Error('请先停止或等当前回合完成再切换权限');this.saved[s.id].permission=name;this.persist()}})
+      set:(s,name)=>{if(this.shared){if(!MODES.includes(name))throw Error('Invalid permission mode');return this.updateSharedSettings(s.id,{permissions:name==='workspace-write'?':workspace':name==='read-only'?':read-only':':danger-full-access',approvalPolicy:name==='danger-full-access'?'never':'on-request',approvalsReviewer:'user'})};if(!MODES.includes(name)||!this.saved[s.id])throw Error('Invalid permission mode');const agent=this.live.get(s.id);if(!agent||agent.active||agent.queue.length||[...this.pendingRequests.values()].some(r=>r.agent===agent))throw Error('请先停止或等当前回合完成再切换权限');const old=this.saved[s.id].permission;this.saved[s.id].permission=name;try{this.persist()}catch(error){this.saved[s.id].permission=old;throw error}}})
     ctx.set('hostApi',{
       registerProject:({path:directory,title})=>{this.requirePluginReady();return this.registerWorkspace(directory,title)},
       projects:()=>ctx.get('workspaceRegistry').list(),chats:cwd=>this.threadRows().filter(t=>!cwd||normalize(t.cwd)===normalize(cwd)),
@@ -145,7 +157,10 @@ export class CodexHost {
   }
   beginPluginReload(){
     this.requireConnection()
-    if(this.isPluginBusy())throw Error('Host busy; plugin replacement must wait')
+    return this.beginPluginShutdown()
+  }
+  beginPluginShutdown(){
+    if(this.closed||this.isPluginBusy())throw Error('Host busy; plugin replacement must wait')
     return this.pluginTransition.begin()
   }
   waitPluginReady(signal){return this.pluginTransition.wait(signal)}
@@ -158,7 +173,7 @@ export class CodexHost {
     this.pendingRequests.clear();this.approvalItems.clear()
     for(const agent of this.live.values()){
       agent.settingsUpdate?.cancel()
-      agent.queue.length=0
+      this.discardQueue(agent)
       // Keep the visible history offline, but only notifications from the next
       // connection may take precedence over that connection's fresh snapshot.
       agent.nativeMessages.clear()
@@ -167,6 +182,48 @@ export class CodexHost {
     }
     this.children=new ChildThreads({interrupt:()=>Promise.resolve()})
   }
+  visibleHistory(nativeId){
+    return this.catalog.readMessages(nativeId).map(m=>({role:m.role,content:[
+      {type:'text',text:m.role==='user'?visibleUserText(m.text):m.text},
+    ]}))
+  }
+  async readSharedThread(agent,saved,projectId,current){
+    const threadId=saved.nativeId
+    let observedProjectId=saved.nativeProjectId
+    const validate=thread=>{
+      if(!thread||thread.id!==threadId||!thread.cwd||normalize(thread.cwd)!==normalize(saved.cwd)||
+          (projectId&&thread.projectId!=null&&thread.projectId!==projectId)||
+          (observedProjectId&&thread.projectId!=null&&thread.projectId!==observedProjectId)){
+        throw Error('聊天与所选项目或目录不一致，请重新选择聊天')
+      }
+      if(thread.projectId)observedProjectId=thread.projectId
+    }
+    // Paginated chats are already hydrated from the bounded local history.
+    // Avoid requesting the entire transcript through the shared desktop socket.
+    const paginated=saved.historyMode==='paginated'
+    const read=await this.rpc.request('thread/read',{threadId,includeTurns:!paginated})
+    if(!current())throw Error('聊天连接已变化，本次未提交')
+    let thread=read.thread
+    validate(thread)
+    if(thread.status?.type==='notLoaded'){
+      const result=await this.rpc.request('thread/resume',{threadId,excludeTurns:true})
+      if(!current())throw Error('聊天连接已变化，本次未提交')
+      validate(result?.thread)
+      thread=result.thread
+      if(thread.status?.type==='notLoaded')throw Error('原聊天尚未加载，请稍后重试')
+    }
+    const turn=thread.turns?.findLast(t=>t.status==='inProgress')
+    if(turn)this.observeTurn(agent,turn.id)
+    // The proxy replays turn/started upon subscription. A missing active ID is
+    // not evidence that an existing desktop task can safely accept new work.
+    if(thread.status?.type==='active'&&!agent.active)throw Error('桌面正在处理该聊天，请等当前任务结束后重试')
+    if(thread.canAcceptDirectInput===false)throw Error('桌面暂不接受这条聊天的输入，请在原客户端检查')
+    if(observedProjectId&&!saved.nativeProjectId){
+      saved.nativeProjectId=observedProjectId
+      this.persist()
+    }
+    this.hydrateShared(agent,thread.turns?.length?thread.turns:read.thread.turns??[])
+  }
   async restoreShared(generation){
     const epoch=this.connectionEpoch,current=()=>!this.closed&&this.rpc.ready&&this.rpc.generation===generation&&this.connectionEpoch===epoch
     if(!current())return
@@ -174,14 +231,13 @@ export class CodexHost {
     for(const agent of [...this.live.values()]){
       const saved=this.saved[agent.id]
       try{
+        // Refresh the bounded local page before subscribing. Later events from
+        // this connection take precedence over the snapshot.
+        if(saved.historyMode==='paginated')agent.messages=this.visibleHistory(saved.nativeId)
         await this.rpc.subscribe(saved.nativeId);if(!current())return
         await this.readSharedSettingsAfterSubscribe(agent.id);if(!current())return
-        const {thread}=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true});if(!current())return
-        if(thread.id!==saved.nativeId||normalize(thread.cwd)!==normalize(saved.cwd))throw Error('Conversation identity changed')
-        if(thread.status?.type==='notLoaded'){await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true});if(!current())return}
-        const turn=thread.turns?.findLast(t=>t.status==='inProgress')
-        if(turn)this.observeTurn(agent,turn.id)
-        this.hydrateShared(agent,thread.turns??[])
+        await this.readSharedThread(agent,saved,saved.nativeProjectId,current)
+        if(!current())return
       }catch{
         if(!current())return
         // A removed or moved conversation cannot block healthy bindings. The
@@ -197,8 +253,11 @@ export class CodexHost {
     const rows=external.filter(t=>!byNative.has(t.id))
     for(const [id,s] of Object.entries(this.saved)){
       const current=external.find(t=>t.id===s.nativeId)
-      if(archived.has(s.nativeId))continue
-        rows.push({...current,id,cwd:s.cwd,title:visibleChatTitle(current?.title,s.title)??id,createdAt:s.createdAt,updatedAt:current?.updatedAt??s.updatedAt,
+      if(archived.has(s.nativeId)||(current&&normalize(current.cwd)!==normalize(s.cwd)))continue
+      if(s.nativeProjectId&&current?.nativeProjectId&&s.nativeProjectId!==current.nativeProjectId)continue
+      const nativeProjectId=current?.nativeProjectId??s.nativeProjectId
+      rows.push({...current,id,cwd:s.cwd,...(nativeProjectId?{nativeProjectId}:{}),
+        historyMode:current?.historyMode??s.historyMode,title:visibleChatTitle(current?.title,s.title)??id,createdAt:s.createdAt,updatedAt:current?.updatedAt??s.updatedAt,
         running:Boolean(this.live.get(id)?.active)})
     }
     return rows
@@ -227,15 +286,20 @@ export class CodexHost {
     this.requireConnection()
     const epoch=this.connectionEpoch,generation=this.rpc.generation
     const id=sessionId??'session-'+randomUUID();if(!/^[a-zA-Z0-9_-]{1,128}$/.test(id)||this.saved[id]||this.live.has(id)||this.provisioning.has(id)||this.catalog.threads().some(t=>t.id===id))throw Error('Session exists or invalid id')
-    const cwd=meta.cwd??this.catalog.listWorkspaces()[0]?.path;if(!cwd)throw Error('请先登记项目目录')
-    if(!this.catalog.listWorkspaces().some(p=>normalize(p.path)===normalize(cwd)))throw Error('Unregistered workspace')
+    const workspaces=this.catalog.listWorkspaces()
+    const cwd=meta.cwd??workspaces[0]?.path;if(!cwd)throw Error('请先登记项目目录')
+    const matches=workspaces.filter(p=>normalize(p.path)===normalize(cwd))
+    if(!matches.length)throw Error('Unregistered workspace')
+    const selected=meta.nativeProjectId
+    if(selected!==undefined&&(!meta.cwd||!selected||!matches.some(p=>p.nativeProjectId===selected)))throw Error('项目已变化，请重新选择项目')
+    if(selected===undefined&&matches.length>1)throw Error('此目录对应多个项目，请按序号重新选择项目')
     const p=this.policy(this.defaultPermission)
     this.provisioning.set(id,{cwd})
-    let result
+    let result,projectId
     try{
-      let projectId
       if(this.shared&&this.catalog.findNativeProject){
-        let project=this.catalog.findNativeProject(cwd)
+        let project=this.catalog.findNativeProject(cwd,selected)
+        if(selected&&project?.nativeProjectId!==selected)throw Error('桌面项目已变化，请重新选择项目')
         if(!project){await this.registerWorkspace(cwd,this.catalog.listWorkspaces().find(p=>normalize(p.path)===normalize(cwd))?.title??path.basename(cwd));project=this.catalog.findNativeProject(cwd)}
         if(!project?.nativeProjectId)throw Error('桌面项目登记尚未确认，未创建聊天。')
         projectId=project.nativeProjectId
@@ -245,9 +309,22 @@ export class CodexHost {
       result=await this.rpc.request('thread/start',this.shared?{cwd,...(projectId?{projectId}:{})}:{cwd,sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',
       developerInstructions:BRIDGE_GUIDANCE,
       ...(this.rpc.options?.httpOnly?{modelProvider:'wechat_http'}:{}),
-      ...(agentOptions?.model&&agentOptions.model!=='default'?{model:agentOptions.model}:{}),config:this.threadConfig(id)})}catch(error){this.provisioning.delete(id);throw error}
-    this.saved[id]={nativeId:result.thread.id,cwd,createdAt:Date.now(),permission:this.defaultPermission,options:agentOptions??{},title:'新对话'};this.persist()
-    try{const handle=await this.makeAgent(id,agentOptions,setup);if(this.shared){await this.rpc.subscribe(result.thread.id);await this.readSharedSettingsAfterSubscribe(id)};return handle}finally{this.provisioning.delete(id)}
+      ...(agentOptions?.model&&agentOptions.model!=='default'?{model:agentOptions.model}:{}),config:this.threadConfig(id)})
+      const thread=result?.thread
+      if(!thread?.id||this.shared&&(!thread.cwd||normalize(thread.cwd)!==normalize(cwd)||
+          (projectId&&(thread.projectId!==undefined||matches.length>1)&&thread.projectId!==projectId)))
+        throw Error('桌面返回的聊天与项目不一致，未提交需求，请重新选择项目')
+      if(this.shared&&(this.connectionEpoch!==epoch||this.rpc.generation!==generation))throw Error('连接已变化，创建结果待核对，请先查看聊天列表')
+      this.saved[id]={nativeId:thread.id,cwd,...(projectId||selected?{nativeProjectId:projectId??selected}:{}),
+        historyMode:thread.historyMode,createdAt:Date.now(),permission:this.defaultPermission,options:agentOptions??{},title:'新对话'}
+      this.persist()
+      const handle=await this.makeAgent(id,agentOptions,setup)
+      if(this.shared){
+        try{await this.rpc.subscribe(thread.id);await this.readSharedSettingsAfterSubscribe(id)}
+        catch(error){this.detach(handle.agent);throw error}
+      }
+      return handle
+    }finally{this.provisioning.delete(id)}
   }
   async resume(args){
     this.requireConnection()
@@ -256,29 +333,31 @@ export class CodexHost {
     const promise=this.resumeOnce(args);this.resuming.set(id,promise)
     try{return await promise}finally{if(this.resuming.get(id)===promise)this.resuming.delete(id)}
   }
-  async resumeOnce({resumeSessionId:id,agentOptions,setup}){
+  async resumeOnce({resumeSessionId:id,agentOptions,setup,nativeProjectId}){
     if(this.live.has(id))return {agent:this.live.get(id),dispose:async()=>{}}
     const listed=this.threadRows().find(t=>t.id===id);if(!listed)throw Error('Conversation is not in the local catalog')
+    if(nativeProjectId&&listed.nativeProjectId&&nativeProjectId!==listed.nativeProjectId)throw Error('项目与聊天不一致')
     const saved=this.saved[id]??{nativeId:id,cwd:listed.cwd,createdAt:listed.createdAt,title:listed.title,permission:this.defaultPermission,options:{}}
-    const history=this.catalog.readMessages(saved.nativeId)
+    if(listed.nativeProjectId)saved.nativeProjectId=listed.nativeProjectId
+    if(listed.historyMode)saved.historyMode=listed.historyMode
+    const history=this.visibleHistory(saved.nativeId)
     if(this.shared){
+      const epoch=this.connectionEpoch
       this.saved[id]=saved;this.persist()
       const handle=await this.makeAgent(id,{},setup)
-      handle.agent.messages=history.map(m=>({role:m.role,content:[{type:'text',text:m.role==='user'?visibleUserText(m.text):m.text}]}))
+      const current=()=>!this.closed&&this.available&&this.connectionEpoch===epoch&&this.live.get(id)===handle.agent
+      handle.agent.messages=history
       try{
         await this.rpc.subscribe(saved.nativeId)
-        const read=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:true})
-        if(normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation directory changed')
-        if(read.thread.status?.type==='notLoaded')await this.rpc.request('thread/resume',{threadId:saved.nativeId,excludeTurns:true})
+        if(!current())throw Error('聊天连接已变化，本次未提交')
+        await this.readSharedThread(handle.agent,saved,nativeProjectId,current)
         await this.readSharedSettingsAfterSubscribe(id)
-        const turn=read.thread.turns?.findLast(t=>t.status==='inProgress')
-        if(turn&&!this.retiredTurns.has(turn.id))this.observeTurn(handle.agent,turn.id)
-        this.hydrateShared(handle.agent,read.thread.turns??[])
+        if(!current())throw Error('聊天连接已变化，本次未提交')
         return handle
       }catch(error){this.detach(handle.agent);throw error}
     }
     const read=await this.rpc.request('thread/read',{threadId:saved.nativeId,includeTurns:false})
-    if(normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation directory changed')
+    if(read.thread.id!==saved.nativeId||normalize(read.thread.cwd)!==normalize(saved.cwd))throw Error('Conversation identity changed')
     if(['active','running','inProgress'].includes(read.thread.status?.type))throw Object.assign(Error('原会话正在运行，请先停止或等待完成'),{code:'SESSION_BUSY'})
     const p=this.policy(saved.permission)
     this.provisioning.set(id,{cwd:saved.cwd})
@@ -287,31 +366,63 @@ export class CodexHost {
       sandbox:p.sandbox,approvalPolicy:p.approvalPolicy,approvalsReviewer:'user',config:this.threadConfig(id),
       ...(agentOptions?.model&&agentOptions.model!=='default'?{model:agentOptions.model}:{})})
       this.saved[id]=saved;this.persist();const handle=await this.makeAgent(id,agentOptions??saved.options,setup)
-      handle.agent.messages=history.map(m=>({role:m.role,content:[{type:'text',text:m.role==='user'?visibleUserText(m.text):m.text}]}));return handle
+      handle.agent.messages=history;return handle
     }finally{this.provisioning.delete(id)}
+  }
+  originOf(input) { return this.inputOrigins.get(input) ?? {origin:'web'} }
+  discardQueue(agent) {
+    const removed = agent.queue.splice(0)
+    const ids = removed.map(input => this.originOf(input).requestId).filter(Boolean)
+    if (ids.length) void this.ctx.emit('session/event',agent.session,{type:'queue/dropped',data:{ids}})
+    return removed
   }
   async makeAgent(id,options={},setup){
     const s=this.saved[id],agent={id,options,ctx:null,status:'idle',active:null,queue:[],messages:[],nativeMessages:new Map(),completedItems:new Set(),idleWaiters:[],sections:[]}
     agent.session={id,header:{id,cwd:s.cwd,createdAt:s.createdAt},deriveMessages:()=>agent.messages}
     agent.ctx={get:key=>key==='systemPrompt'?{section:section=>agent.sections.push(section)}:this.ctx.get(key),on:(...a)=>this.ctx.on(...a),effect:fn=>this.ctx.effect(fn)}
-    agent.inbox={clear:()=>agent.queue.splice(0)}
-    agent.followup=input=>{this.requireConnection();this.requirePluginReady();if(this.live.get(id)!==agent)throw Error('聊天连接已更新，请重新选择聊天');if(agent.queue.length>=50)throw Error('消息队列已满');agent.queue.push(input);queueMicrotask(()=>this.pump(agent))}
+    agent.inbox={clear:()=>this.discardQueue(agent)}
+    agent.followup=(input, tracking)=>{
+      this.requireConnection()
+      this.requirePluginReady()
+      if(this.live.get(id)!==agent)throw Error('聊天连接已更新，请重新选择聊天')
+      if(agent.queue.length>=50)throw Error('消息队列已满')
+      if(tracking?.requestId)this.inputOrigins.set(input,{origin:'wechat',requestId:tracking.requestId})
+      if(tracking?.verifyTarget)this.inputGuards.set(input,tracking)
+      agent.queue.push(input)
+      queueMicrotask(()=>this.pump(agent))
+    }
     agent.whenIdle=()=>agent.active||agent.queue.length?new Promise(resolve=>agent.idleWaiters.push(resolve)):Promise.resolve()
-    agent.cancel=async()=>{if(this.shared)this.requireConnection();agent.queue.length=0;if(agent.active){agent.active.cancelled=true;agent.active.abort.abort();if(agent.active.nativeId)await this.interruptRoot(s.nativeId,agent.active.nativeId)}for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort();}
+    agent.cancel=async()=>{if(this.shared)this.requireConnection();this.discardQueue(agent);if(agent.active){agent.active.cancelled=true;agent.active.abort.abort();if(agent.active.nativeId)await this.interruptRoot(s.nativeId,agent.active.nativeId)}for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort();}
     if(setup)await setup(agent.ctx,agent)
     this.live.set(id,agent)
-    return {agent,dispose:async()=>{if(this.pluginTransition.active&&!this.closed)return;if(this.shared){agent.queue.length=0;if(agent.active){agent.active.abort.abort();agent.active.abort=new AbortController()}return}await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
+    return {agent,dispose:async()=>{if(this.pluginTransition.active&&!this.closed)return;if(this.shared){this.discardQueue(agent);if(agent.active){agent.active.abort.abort();agent.active.abort=new AbortController()}return}await agent.cancel();await agent.whenIdle();this.live.delete(id)}}
   }
   async pump(agent){
     if(agent.active||!agent.queue.length||this.closed||!this.available)return
     const input=agent.queue.shift(),saved=this.saved[agent.id],number=++this.serial
-    agent.active={number,nativeId:null,items:new Map(),lastText:'',abort:new AbortController()};agent.status='running'
-    agent.messages.push(input);agent.messages=agent.messages.slice(-200)
-    this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:number}})
+    agent.active={number,...this.originOf(input),nativeId:null,items:new Map(),lastText:'',abort:new AbortController()};agent.status='running'
+    this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:number,...this.originOf(input)}})
     const p=this.policy(saved.permission)
     const text=(input.content??[]).map(c=>c.text??'').join('\n')
     const channel=[windowsPatchGuidance(this.rpc.options?.executable),...agent.sections.map(s=>s.text)].filter(Boolean).join('\n')
+    const guard=this.inputGuards.get(input)
+    this.inputGuards.delete(input)
     try{
+      if (guard?.requireReadOnly) {
+        if (this.shared) {
+          try { await this.readSharedSettings(agent.id) }
+          catch { throw Error('无法核实桌面只读设置，本次未提交。') }
+        }
+        const permission=this.shared?this.sharedPermission(agent.id):saved.permission
+        if(permission!=='read-only')throw Error('当前聊天未确认只读权限，本次未提交。请先核对权限模式。')
+      }
+      if (guard) {
+        if (agent.active?.number!==number || agent.active.cancelled || !this.available) {
+          throw Error('状态已变化，本次未提交。')
+        }
+        guard.verifyTarget()
+      }
+      agent.messages.push(input);agent.messages=agent.messages.slice(-200)
       const images=this.imageInputs(input.attachments)
       if(!this.shared&&saved.title==='新对话'){
         saved.title=text.replace(/\s+/g,' ').slice(0,100)||'新对话';this.persist()
@@ -340,7 +451,7 @@ export class CodexHost {
     this.failing=Promise.resolve().then(async()=>{
       try{
         for(const agent of this.live.values()){
-          agent.queue.length=0
+      this.discardQueue(agent)
           try{this.end(agent,{kind:'error',error:{message:'Codex 连接或子任务停止失败，请重启本地组件'}},{stopChildren:false})}catch{}
           finally{for(const done of agent.idleWaiters.splice(0))done()}
         }
@@ -362,11 +473,12 @@ export class CodexHost {
   }
   end(agent,reason,{stopChildren=true,retire=true}={}){
     if(!agent.active)return
+    const {origin,requestId}=agent.active
     const turn=agent.active.number;if(retire&&agent.active.nativeId)this.retiredTurns.add(agent.active.nativeId);if(this.retiredTurns.size>1000)this.retiredTurns.delete(this.retiredTurns.values().next().value);agent.active.abort.abort()
     if(stopChildren&&agent.active.nativeId)void this.children.completeRoot(this.saved[agent.id].nativeId,agent.active.nativeId).catch(()=>this.failBackend()).catch(()=>{})
     for(const r of this.pendingRequests.values())if(r.agent===agent)r.abort.abort()
     agent.active=null;agent.status='idle';this.saved[agent.id].updatedAt=Date.now();this.persist()
-    this.ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn,reason}})
+    this.ctx.emit('session/event',agent.session,{type:'turn/end',data:{turn,reason,origin,requestId}})
     if(agent.queue.length)queueMicrotask(()=>this.pump(agent));else for(const done of agent.idleWaiters.splice(0))done()
   }
   onEvent(event){
@@ -403,13 +515,13 @@ export class CodexHost {
   }
   observeTurn(agent,turnId){
     if(agent.active||!turnId||this.retiredTurns.has(turnId))return
-    agent.active={number:++this.serial,nativeId:turnId,items:new Map(),lastText:'',abort:new AbortController(),external:true};agent.status='running'
+    agent.active={number:++this.serial,nativeId:turnId,items:new Map(),lastText:'',abort:new AbortController(),external:true,origin:'desktop'};agent.status='running'
     this.children.registerRoot(this.saved[agent.id].nativeId,turnId,agent)
-    this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:agent.active.number}})
+    this.ctx.emit('session/event',agent.session,{type:'turn/start',data:{turn:agent.active.number,origin:'desktop'}})
   }
   detach(agent){
     agent.settingsUpdate?.cancel()
-    agent.queue.length=0
+    this.discardQueue(agent)
     this.end(agent,{kind:'aborted'})
     this.live.delete(agent.id)
   }
@@ -438,7 +550,7 @@ export class CodexHost {
     if(method==='item/started'){
       active.items.set(p.item.id,p.item)
       if(p.item.type==='agentMessage')this.ctx.emit('agent/assistant-stream',{agent,frame:{type:'start',attemptId:p.item.id,turn:active.number}})
-      else if(!['reasoning','userMessage'].includes(p.item.type))this.ctx.emit('session/event',agent.session,{type:'tool/call',data:{turn:active.number,name:({commandExecution:'运行命令',fileChange:'修改文件',mcpToolCall:'使用工具',webSearch:'搜索资料'})[p.item.type]??'处理任务',arguments:'{}'}})
+      else if(!['reasoning','userMessage'].includes(p.item.type))this.ctx.emit('session/event',agent.session,{type:'tool/call',data:{turn:active.number,origin:active.origin,requestId:active.requestId,callId:p.item.id,name:({commandExecution:'运行命令',fileChange:'修改文件',mcpToolCall:'使用工具',webSearch:'搜索资料'})[p.item.type]??'处理任务'}})
     } else if(method==='item/agentMessage/delta'){
       this.ctx.emit('agent/assistant-stream',{agent,frame:{type:'chunk',attemptId:p.itemId,turn:active.number,chunk:{type:'text-delta',text:p.delta}}})
     } else if(this.shared&&active.external&&method==='item/completed'&&p.item?.type==='userMessage'){
@@ -447,7 +559,7 @@ export class CodexHost {
       const key=JSON.stringify([turnId,p.item.id]);if(this.shared&&agent.completedItems.has(key))return observed
       if(this.shared)agent.completedItems.add(key)
       const m=message(String(p.item.text??''));active.lastText=p.item.text??'';if(this.shared)this.nativeMessage(agent,turnId,p.item);else agent.messages.push(m)
-      this.ctx.emit('session/event',agent.session,{type:'assistant/message',data:{turn:active.number,message:m}})
+      this.ctx.emit('session/event',agent.session,{type:'assistant/message',data:{turn:active.number,origin:active.origin,requestId:active.requestId,message:m}})
       this.ctx.emit('agent/assistant-stream',{agent,frame:{type:'end',attemptId:p.item.id,turn:active.number}})
     } else if(method==='turn/completed'){
       this.end(agent,p.turn.status==='completed'?{kind:'completed'}:p.turn.status==='interrupted'?{kind:'aborted'}:{kind:'error',error:{message:p.turn.error?.message??'Codex turn failed'}})
@@ -489,7 +601,7 @@ export class CodexHost {
     const record={agent,abort};this.pendingRequests.set(id,record)
     try{
       if(mcpPreview!==undefined){
-        const request={agent,toolName:'原生工具调用（仅本次）',reason:mcpPreview,displayReason:mcpPreview,signal:abort.signal}
+        const request={agent,toolName:'原生工具调用（仅本次）',reason:mcpPreview,displayReason:mcpPreview,operation:describeNativeOperation(p.serverName,p._meta.tool_name,p._meta.tool_params),signal:abort.signal}
         const answer=await this.ctx.waterfall('approval/request',request,()=>this.web?this.web.interaction({...request,kind:'approval'}):Promise.resolve('cancelled'))
         if(abort.signal.aborted)return undefined
         return answer==='allowed-once'?{action:'accept',content:{}}:{action:answer==='rejected'?'decline':'cancel',content:null}
@@ -542,12 +654,22 @@ export class CodexHost {
     }
     return this.toolSignals.run(signal,()=>this.initiator.run(agent,()=>tool.execute(args)))
   }
-  async sendFromWeb({sessionId,cwd,text}){
+  async sendFromWeb({sessionId,cwd,nativeProjectId,text}){
     this.requirePluginReady()
     if(typeof text!=='string'||!text.trim()||text.length>16000)throw Error('请输入有效消息')
-    const handle=sessionId?(this.live.has(sessionId)?{agent:this.live.get(sessionId)}:await this.resume({resumeSessionId:sessionId})):
-      await this.create({meta:{cwd},agentOptions:{provider:'codex',model:this.defaultModel??'default'}})
-    handle.agent.followup({role:'user',source:{kind:'user'},content:[{type:'text',text}]})
+    const verifyTarget=()=>{
+      if(nativeProjectId!==undefined&&(!nativeProjectId||!cwd||!this.catalog.listWorkspaces().some(p=>
+        p.nativeProjectId===nativeProjectId&&normalize(p.path)===normalize(cwd))))throw Error('项目已变化，请重新选择')
+      if(!sessionId||!cwd)return
+      const row=this.threadRows().find(t=>t.id===sessionId)
+      if(!row||normalize(row.cwd)!==normalize(cwd)||(nativeProjectId&&row.nativeProjectId&&row.nativeProjectId!==nativeProjectId))
+        throw Error('聊天与所选项目不一致，请重新选择')
+    }
+    verifyTarget()
+    const handle=sessionId?await this.resume({resumeSessionId:sessionId,nativeProjectId}):
+      await this.create({meta:{cwd,nativeProjectId},agentOptions:{provider:'codex',model:this.defaultModel??'default'}})
+    sessionId=handle.agent.id
+    handle.agent.followup({role:'user',source:{kind:'user'},content:[{type:'text',text}]},{verifyTarget})
     return {sessionId:handle.agent.id}
   }
   async close(){

@@ -191,18 +191,18 @@ test('a live web agent receives the WeChat channel brief exactly once when bound
 });
 
 test('configure-project phrases switch one named project and reject chained actions', () => {
-  for (const input of ['配置项目，涡轮叶片', '配置项目 涡轮叶片', '配置项目, 涡轮叶片']) {
+  for (const input of ['配置项目，示例项目', '配置项目 示例项目', '配置项目, 示例项目']) {
     const parsed = parseCommand(input);
-    assert.equal(parsed?.name, 'workspace'); assert.equal(parsed?.args, '涡轮叶片');
+    assert.equal(parsed?.name, 'workspace'); assert.equal(parsed?.args, '示例项目');
   }
-  for (const input of ['配置项目', '配置项目，', '请解释配置项目，涡轮叶片', '配置项目，涡轮叶片，然后执行测试',
-    '配置项目 涡轮叶片并运行测试', '配置项目 涡轮叶片\n删除文件', '“配置项目 涡轮叶片”']) assert.equal(parseCommand(input), null, input);
+  for (const input of ['配置项目', '配置项目，', '请解释配置项目，示例项目', '配置项目，示例项目，然后执行测试',
+    '配置项目 示例项目并运行测试', '配置项目 示例项目\n删除文件', '“配置项目 示例项目”']) assert.equal(parseCommand(input), null, input);
 });
 
 test('management replies lead with plain Codex instructions and natural phrases', async () => {
   const commands = createCommands({
     describeConversation: async () => ({ workspace: '/fake', model: 'codex/fake' }),
-    listWorkspaces: async () => ({ entries: [{ title: '涡轮叶片', path: '/fake' }] }),
+    listWorkspaces: async () => ({ entries: [{ title: '示例项目', path: '/fake' }] }),
     listSessions: async () => ({ entries: [{ id: 'fake-chat', title: '仿真分析' }], workspace: '/fake' }),
     listModels: async () => ({ entries: [{ label: 'codex/fake' }] }),
   });

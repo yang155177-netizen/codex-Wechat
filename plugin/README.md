@@ -64,7 +64,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 sta
 
 ## 3. 先做一次小任务
 
-选择测试项目和聊天，发送“查看项目里的文件，解释入口，不修改文件”。确认能够收到回答，再试着请求一个结果文件。
+微信中发“有哪些项目”，按列表发“切换到4，有哪些聊天”，再发“继续聊天 2”。请按实际列表替换序号。可以发“严格只读分析当前项目，解释入口”。收到回答后再试着请求一个结果文件。
 
 默认权限是 `read-only`。需要执行命令或修改文件时，Codex 原生审批由本组件展示；核对具体命令、目录、修改内容后再选择是否允许。权限按聊天保存，权限切换不会自动应用到其他聊天。选择 `danger-full-access` 会关闭这类运行审批，命令具备当前 Windows 用户权限，应只在自己理解任务范围时使用。
 
@@ -120,6 +120,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\manage.ps1 rem
 | `projects` | 额外登记项目，元素为 `{"path":"D:\\Projects\\demo","title":"示例"}` |
 | `wechat` | 设为 `false` 或 `{"enabled":false}` 禁用微信，保留本机页面。默认 `autoLogin:false`；显式设为 `true` 时允许插件在未绑定时发起登录 |
 | `wechat.qrInCard` | 默认 `true`；显式设为 `false` 时不注册微信二维码管理卡片路由，适用于自行使用命令行绑定的配置 |
+| `wechat.progress` | `brief` 默认每回合最多一条工具进度，`off` 关闭进度，`verbose` 显示去重后的详细进度。审批与最终结果独立发送 |
 | `wechat.media.maxOutboundBytes` | 单个回传文件的字节上限，默认 50 MiB；宿主与微信插件采用同一值，修改后在空闲时一起更新。提高上限不保证微信服务端接受，实际还受网络与上传超时影响 |
 | `wechat.media.dir` | 可选的附件缓存绝对路径；使用新的空目录或本组件已标记的专用目录，启动时保护目录权限；不填则使用 `stateDir\\wechat\\media` |
 

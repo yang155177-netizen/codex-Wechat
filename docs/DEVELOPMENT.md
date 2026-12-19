@@ -1,6 +1,14 @@
 # 开发与验证
 
-Python 3.11+，优先 Windows。建议在独立虚拟环境运行：
+## 当前 Node.js 宿主
+
+在 `plugin` 目录使用 Node.js 24 及以上版本。执行 `npm ci` 安装锁定依赖，再执行 `npm test` 和 `npm run test:upstream`。单独复核手机入口可运行 `node --test test/wechat-navigation.test.mjs`。
+
+测试用临时目录、合成数据、模拟微信服务和假原生后端。禁止用已绑定的账号、日常桌面配置和实际项目做故障注入。
+
+## 历史 Python 0.5
+
+Python 3.11+，优先 Windows。建议在独立虚拟环境运行。
 
 ```powershell
 py -3 -m venv .venv

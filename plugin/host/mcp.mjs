@@ -100,7 +100,7 @@ export function registerMcp(ctx, host, _web) {
       const reply = result => json(res, 200, {jsonrpc:'2.0', id, result})
       if (method === 'initialize') {
         const protocolVersion = VERSIONS.includes(params.protocolVersion) ? params.protocolVersion : VERSIONS.at(-1)
-        reply({protocolVersion, capabilities:{tools:{listChanged:false}}, serverInfo:{name:'codex-wechat', version:'0.7.0'}})
+        reply({protocolVersion, capabilities:{tools:{listChanged:false}}, serverInfo:{name:'codex-wechat', version:'0.9.2'}})
       } else if (method === 'ping') reply({})
       else if (method === 'tools/list') {
         const tools = [...host.tools.values()].map(tool => ({name:tool.name,

@@ -203,9 +203,13 @@ function ManageTools([bool]$Install) {
     $manifest.mcpCommand.executed = $true; WriteManifest $manifest
     return 'tools-installed'
 }
+function Assert-LauncherOwner {
+    NoLinks $ownerFile
+    if (-not (Test-Path -LiteralPath $ownerFile -PathType Leaf) -or [IO.File]::ReadAllText($ownerFile) -cne 'codex-wechat-desktop-v1') { throw 'This is not an owned desktop launcher directory.' }
+}
 function ReadManifest {
-    NoLinks $manifestFile; NoLinks $ownerFile
-    if (-not (Test-Path -LiteralPath $ownerFile -PathType Leaf) -or [IO.File]::ReadAllText($ownerFile) -ne 'codex-wechat-desktop-v1') { throw 'This is not an owned desktop launcher directory.' }
+    NoLinks $manifestFile
+    Assert-LauncherOwner
     $data = Read-PluginJson $manifestFile
     if ($data.version -ne 1 -or $data.owner -ne 'codex-wechat-desktop-v1') { throw 'Unsupported desktop manifest.' }
     return $data
@@ -261,9 +265,22 @@ if ($Action -eq 'prepare') {
     $webRuntime = FullPath $WebRuntimeFile
     foreach ($exe in @($desktop, $native, $nodeExe)) { if ([IO.Path]::GetExtension($exe) -ne '.exe') { throw 'Desktop, native Codex, and Node must be Windows executables.' } }
     if ((Test-Path -LiteralPath $private) -and (Get-ChildItem -LiteralPath $private -Force | Select-Object -First 1)) {
-        $previous = ReadManifest
-        $existing = GetOwnedProcess $previous
-        if ($existing) { $existing.Dispose(); throw 'Please close the desktop before preparing a replacement launcher.' }
+        if (Test-Path -LiteralPath $manifestFile) {
+            $previous = ReadManifest
+            $existing = GetOwnedProcess $previous
+            if ($existing) { $existing.Dispose(); throw 'Please close the desktop before preparing a replacement launcher.' }
+        } else {
+            # An interrupted first build may have created state but no usable manifest yet.
+            Assert-LauncherOwner
+            if (-not (Test-PluginStateMarker $private)) { throw 'Missing launcher private state marker.' }
+            foreach ($entry in Get-ChildItem -LiteralPath $private -Force) {
+                if ($entry.FullName -eq $ownerFile -or $entry.Name -eq '.codex-wechat-state') { continue }
+                NoLinks $entry.FullName
+                if (-not $entry.PSIsContainer -or $entry.Name -notmatch '^(desktop-state|build-[0-9]{14}-[a-f0-9]{32})$') {
+                    throw 'Unexpected files in unfinished launcher directory. Original files preserved.'
+                }
+            }
+        }
     }
     Protect-PluginDirectory $private @((Split-Path -Parent $desktop), (Split-Path -Parent $native), (Split-Path -Parent $nodeExe), (Split-Path -Parent $proxy), (Split-Path -Parent $mcp))
     if (-not (Test-Path -LiteralPath $ownerFile)) { [IO.File]::WriteAllText($ownerFile, 'codex-wechat-desktop-v1') }

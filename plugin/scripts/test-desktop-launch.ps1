@@ -51,8 +51,13 @@ class DesktopFixture {
     $beforeProcess = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'Process')
     $beforeUser = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'User')
     $beforeMachine = [Environment]::GetEnvironmentVariable('CODEX_CLI_PATH', 'Machine')
+    # A failed first shim compilation can leave the marker and state without a manifest.
+    . (Join-Path $PSScriptRoot 'helpers.ps1')
+    Protect-PluginDirectory $private
+    Protect-PluginDirectory (Join-Path $private 'desktop-state')
+    [IO.File]::WriteAllText((Join-Path $private '.codex-wechat-desktop'), 'codex-wechat-desktop-v1')
     $prepared = & $launcher prepare @options
-    Assert ($prepared.status -eq 'prepared') 'prepare succeeds'
+    Assert ($prepared.status -eq 'prepared') 'prepare retries an owned, incomplete first build'
     $manifestFile = Join-Path $private 'desktop-manifest.json'
     $manifest = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert ($manifest.desktopPath -eq $app -and $manifest.nativeCodexPath -eq $native -and $manifest.nodePath -eq $node -and $manifest.proxyPath -eq $proxy) 'exact executable/source paths recorded'

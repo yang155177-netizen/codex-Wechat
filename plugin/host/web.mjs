@@ -1,11 +1,19 @@
 import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual, createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { sameRoot } from './selection.mjs';
 
 const MAX_BODY = 64 * 1024;
 const digest = value => createHash('sha256').update(String(value)).digest();
 const equal = (a, b) => timingSafeEqual(digest(a), digest(b));
 const fail = (status, message) => Object.assign(new Error(message), { status });
+
+function validateProject(cwd, id) {
+  if (typeof id !== 'string' || !id.trim() || id.length > 200 || /[\x00-\x1f]/.test(id) ||
+      typeof cwd !== 'string' || !cwd.trim() || cwd.length > 4096 || /[\x00-\x1f]/.test(cwd)) {
+    throw fail(400, '请选择有效的项目和目录');
+  }
+}
 
 async function readJson(req) {
   let size = 0; const chunks = [];
@@ -134,13 +142,26 @@ export function createWebHost(ctx, { port = 0, token = randomBytes(32).toString(
         if (typeof data.path !== 'string' || !data.path.trim() || data.title !== undefined && typeof data.title !== 'string') throw fail(400, '请输入项目完整路径');
         result = await api.registerProject({ path:data.path, title:data.title });
       }
-      else if (req.method === 'GET' && url.pathname === '/api/chats') result = await api.chats(url.searchParams.get('cwd') ?? '');
+      else if (req.method === 'GET' && url.pathname === '/api/chats') {
+        const cwd = url.searchParams.get('cwd') ?? '';
+        const id = url.searchParams.get('nativeProjectId');
+        if (id === null) result = await api.chats(cwd);
+        else {
+          validateProject(cwd, id);
+          const matches = (await api.projects()).filter(p => sameRoot(p.path ?? p.cwd, cwd));
+          if (!matches.some(p => p.nativeProjectId === id)) throw fail(409, '项目已变化，请刷新列表后重新选择');
+          // Older desktop conversations have only a directory. Keep them separate from assigned chats.
+          result = (await api.chats(cwd)).filter(c => !c.nativeProjectId || c.nativeProjectId === id);
+          if (matches.length > 1) result = result.map(c => c.nativeProjectId ? c : { ...c, unassigned:true });
+        }
+      }
       else if (req.method === 'GET' && url.pathname === '/api/history') result = await api.history(url.searchParams.get('id') ?? '');
       else if (req.method === 'GET' && url.pathname === '/api/settings') result = await api.settings();
       else if (req.method === 'POST' && url.pathname === '/api/chat') {
         const data = await readJson(req);
         if (typeof data.text !== 'string' || !data.text.trim() || data.text.length > 32000) throw fail(400, '请输入有效消息');
-        result = await api.send({ sessionId: data.sessionId, cwd: data.cwd, text: data.text });
+        if (data.nativeProjectId !== undefined) validateProject(data.cwd, data.nativeProjectId);
+        result = await api.send({ sessionId: data.sessionId, cwd: data.cwd, nativeProjectId: data.nativeProjectId, text: data.text });
       } else if (req.method === 'POST' && url.pathname === '/api/stop') {
         const data = await readJson(req);
         if (typeof data.sessionId !== 'string' || !data.sessionId) throw fail(400, '缺少会话编号');
@@ -155,6 +176,7 @@ export function createWebHost(ctx, { port = 0, token = randomBytes(32).toString(
   server.requestTimeout = 15000; server.headersTimeout = 10000;
   return {
     get token() { return token; },
+    get hasPending() { return pending.size > 0; },
     get origin() { return origin; }, get urlorigin() { return origin; },
     get url() { return origin ? origin + '/#' + encodeURIComponent(token) : undefined; },
     start() {
@@ -181,7 +203,7 @@ export function createWebHost(ctx, { port = 0, token = randomBytes(32).toString(
       return new Promise((resolve, reject) => {
         const entry = { resolve, reject, signal: request.signal,
           public: { id, kind, expires, sessionId: request.agent?.session?.id ?? request.sessionId,
-            toolName: request.toolName, reason: request.displayReason ?? request.reason ?? request.prompt, questions } };
+            toolName: request.toolName, ...(request.operation ? {operation:request.operation} : {}), reason: request.displayReason ?? request.reason ?? request.prompt, questions } };
         entry.onAbort = () => finish(id, undefined, new Error('Interaction cancelled'));
         entry.timer = setTimeout(() => finish(id, undefined, new Error('Interaction expired')), Math.max(0, expires - Date.now()));
         entry.timer.unref?.(); pending.set(id, entry);

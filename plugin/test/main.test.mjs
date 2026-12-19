@@ -325,3 +325,48 @@ test('cancelling one question tool removes its page prompt without cancelling th
  await call(app,'/api/answer',{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({id:rows[0].id,answer:{answers:[{id:'owner',selected:[],custom:'ok'}]}})})
  await next
 })
+
+test('upgrade exits only when authenticated and idle, including web approvals', async t=>{
+  const f=fixture(t), app=await f.boot()
+  const request=()=>call(app,'/api/prepare-update',{method:'POST',headers:{Authorization:'Bearer '+app.web.token}})
+  assert.equal((await call(app,'/api/prepare-update',{method:'POST'})).status,401)
+  app.host.live.set('busy',{queue:[{}]})
+  assert.equal((await request()).status,409)
+  app.host.live.delete('busy')
+  const abort=new AbortController()
+  const card=app.web.interaction({kind:'approval',signal:abort.signal}).catch(()=>{})
+  assert.equal((await request()).status,409)
+  assert.equal(f.closeCount,0)
+  abort.abort()
+  await card
+  assert.equal((await request()).status,200)
+  for(let i=0;i<30&&!f.closeCount;i++)await new Promise(r=>setTimeout(r,10))
+  assert.equal(f.closeCount,1)
+})
+
+test('idle upgrade after shared desktop shuts down does not require a live connection', async t=>{
+  const f=fixture(t)
+  f.rpc.ownsBackend=false
+  const app=await f.boot()
+  app.host.suspendShared()
+  assert.equal(app.host.available,false)
+  assert.throws(()=>app.host.beginPluginReload(),/桌面连接/)
+  const result=await call(app,'/api/prepare-update',{method:'POST',headers:{Authorization:'Bearer '+app.web.token}})
+  assert.equal(result.status,200)
+  assert.equal(JSON.parse(result.text).ok,true)
+  for(let i=0;i<30&&!f.closeCount;i++)await new Promise(r=>setTimeout(r,10))
+  assert.equal(f.closeCount,1)
+})
+
+test('idle upgrade resumes ingress if transition cannot start', async t=>{
+  const f=fixture(t),events=[]
+  const app=await createApplication({...f.config,wechat:{}},{rpc:f.rpc,catalog:f.catalog,
+    applyWechat:()=>({ready:Promise.resolve(),isBusy:()=>false,quiesce:async()=>{events.push('pause');return true},
+      resumeIngress:async()=>{events.push('resume')}})})
+  t.after(()=>app.close())
+  app.host.pluginTransition.begin=()=>{throw Error('transition unavailable')}
+  const result=await call(app,'/api/prepare-update',{method:'POST',headers:{Authorization:'Bearer '+app.web.token}})
+  assert.equal(result.status,409)
+  assert.deepEqual(events,['pause','resume'])
+  assert.equal(f.closeCount,0)
+})

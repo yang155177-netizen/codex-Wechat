@@ -184,3 +184,43 @@ independent mode retains its existing scope notice.
 - Private paths stay blocked. Files outside the project and received media
   require a separate one-time grant. An upload already accepted by the server
   cannot be recalled by cancelling the remaining steps.
+
+## 0.8 – Codex navigation and turn ownership
+
+- The Codex host injects a per-bridge navigation adapter. Standalone upstream
+  hosts keep their own command handlers. Project and chat selections are local,
+  scoped to the last fully sent list, and revalidated before dispatch.
+- The store writes a binding transition atomically. Switching active targets is
+  refused. A failed write keeps the old target. A different target clears follow.
+- Inbound direct text is separated from replies with quoted or attached content.
+  Delivery failures invalidate menus. Only tracked turns emit WeChat progress.
+  Dropped queue entries release their own pending prompts and typing timers.
+- The command help and welcome text describe combined project selection and
+  chat listing. See `plugin/test/wechat-navigation.test.mjs` for integration tests.
+- In 0.8.1 the bridge shows how many later WeChat messages are waiting when
+  a tool starts. The Codex host omits command arguments from progress events.
+
+## 0.9 – Phone controls and installation
+
+- The Codex adapter presents short titles, local update dates, compact status,
+  scoped attachment batches and verified access presets. Full access requires
+  a recent owner warning even for the legacy slash confirmation.
+- The interaction router keeps the original native parameters with the live
+  request. The phone and local page show a readable description of every field.
+- Media downloads use unique names, exclusive creation and owner-only mode.
+  The side-effect test checks both exclusive creation and the private file mode.
+- Windows setup stages a fixed list of runtime files, installs locked packages
+  and requests an idle-only shutdown before changing managed releases.
+
+## 0.9.1 — Shared project identity and session recovery
+
+- `lib/bridge.js` forwards the selected native project ID for both creation and resume, verifies the follow target, and preserves the chat when the original client holds the writer lock.
+- `lib/store.js` can add an explicit identity to a legacy path selection without resetting the current chat, follow state or recap.
+
+## 0.9.2 — Project file delivery
+
+- `lib/bridge.js` pins the owner, bot credentials and client for host-managed
+  file delivery. Only direct text can select a file or confirm delivery.
+- `lib/bridge.js` redacts one-time file codes in outbound message previews.
+- `lib/onboarding.js` includes an example for requesting an existing file.
+  Matching, discovery and single-use confirmation live in the host.

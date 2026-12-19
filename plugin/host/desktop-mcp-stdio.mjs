@@ -35,7 +35,7 @@ export function startDesktopMcpStdio({runtimePath,input=process.stdin,output=pro
     if(typeof id!=='string'&&!Number.isSafeInteger(id)){error(null,-32600,'Invalid request id');return;}
     if(!params||typeof params!=='object'||Array.isArray(params)){error(id,-32602,'Invalid params');return;}
     if(pending.has(id)){error(id,-32600,'Duplicate request id');return;}
-    if(method==='initialize'){send({jsonrpc:'2.0',id,result:{protocolVersion:MCP_VERSIONS.includes(params.protocolVersion)?params.protocolVersion:MCP_VERSIONS.at(-1),capabilities:{tools:{listChanged:false}},serverInfo:{name:'codex-wechat-desktop',version:'0.7.0'}}});return;}
+    if(method==='initialize'){send({jsonrpc:'2.0',id,result:{protocolVersion:MCP_VERSIONS.includes(params.protocolVersion)?params.protocolVersion:MCP_VERSIONS.at(-1),capabilities:{tools:{listChanged:false}},serverInfo:{name:'codex-wechat-desktop',version:'0.9.2'}}});return;}
     if(method==='ping'){send({jsonrpc:'2.0',id,result:{}});return;}
     if(!['tools/list','tools/call'].includes(method)){error(id,-32601,'Unsupported method');return;}
     if(pending.size>=maxConcurrent){error(id,-32000,'Too many pending requests');return;}

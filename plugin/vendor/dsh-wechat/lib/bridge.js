@@ -16,6 +16,7 @@ import os from 'node:os'
 
 import { checkAccess } from './config.js'
 import { createCommands, parseCommand, runCommand } from './commands.js'
+import { parseApprovalReply } from './approval.js'
 import { createTextUserMessage, describeAgentRoute, latestAssistantText, messageText, newSessionId, service } from './harness.js'
 import { ITEM_TYPE, TYPING } from './ilink/api.js'
 import { newClientId } from './ilink/crypto.js'
@@ -178,6 +179,7 @@ function timeoutLabel(seconds) {
  */
 function redactOneTimeTokens(text) {
   return String(text ?? '')
+    .replace(/确认发送\s*\d{6}/gu, '确认发送 [已隐藏]')
     .replace(/([?&]t=)[0-9a-f]{8,}/gi, '$1[已隐藏]')
     .replace(/\/t\/[0-9a-f]{8,}\//gi, '/t/[已隐藏]/')
 }
@@ -264,6 +266,7 @@ export class WechatBridge {
     this.refreshInstalledVersion = options.refreshInstalledVersion ?? null
     this.logger = options.logger
     this.commands = createCommands(this)
+    this.navigation = service(this.ctx, 'createWechatNavigation')?.(this)
 
     this.connected = false
     this.botId = null
@@ -289,7 +292,7 @@ export class WechatBridge {
   }
 
   isBusy() {
-    return this.#activeWork.size > 0 || this.#pending.size > 0 ||
+    return Boolean(this.navigation?.hasPendingUploads()) || this.#activeWork.size > 0 || this.#pending.size > 0 ||
       [...this.#runningTurn.keys()].some(id => this.watchesInteraction(id))
   }
 
@@ -309,6 +312,7 @@ export class WechatBridge {
         if (!enabled || !sessionId) continue
         try {
           if (this.isArchived(sessionId)) continue
+          const selected = this.navigation?.target(key)
           const registry = this.agents
           if (!registry) throw new Error('agents service unavailable while restoring follow')
           const live = registry.get(sessionId)
@@ -320,9 +324,12 @@ export class WechatBridge {
           const presetId = await this.resolveAgentPreset()
           const handle = await registry.resume({
             resumeSessionId: sessionId,
+            ...(selected?.nativeProjectId ? { nativeProjectId:selected.nativeProjectId } : {}),
             ...(this.#agentOptions(key) ? { agentOptions: this.#agentOptions(key) } : {}),
             setup: async agentCtx => { await this.#mountPreset(agentCtx, presetId) },
           })
+          if (this.navigation && (!this.store.isFollowing(key) || this.store.sessionFor(key) !== sessionId ||
+              this.navigation.target(key).nativeProjectId !== selected.nativeProjectId)) continue
           this.#track(handle, key)
         } catch (error) {
           const detail = `恢复微信跟随会话 ${sessionId} 失败（保留原绑定）：${error?.message ?? error}`
@@ -548,6 +555,10 @@ export class WechatBridge {
    * @returns {Promise<void>}
    */
   handleInbound(message, botId = null) {
+    if (this.navigation && message?.from_user_id) {
+      const key = botId ? withBot(conversationKeyOf(message), botId) : conversationKeyOf(message)
+      return this.#chain(key, () => this.#handleInbound(message, botId))
+    }
     return this.#work(() => this.#handleInbound(message, botId))
   }
 
@@ -591,8 +602,23 @@ export class WechatBridge {
     }
 
     const content = await this.#normalizeInbound(message)
+    if (this.navigation && content.mediaFailed) {
+      await this.deliver(conversationKey, '附件接收或解密失败，本条未提交。请检查文件大小并重新上传。')
+      return
+    }
     if (content.text.length === 0) {
       this.logger.debug?.('inbound message carried no usable text')
+      return
+    }
+
+    const first = message.item_list[0]
+    const direct = message.item_list.length === 1 && itemType(first) === ITEM_TYPE.TEXT &&
+      !first.ref_msg && !message.ref_msg && typeof itemPayload(first).text === 'string'
+    const parsed = direct || !this.navigation ? parseCommand(content.text) : null
+    if (this.navigation && direct && await this.navigation.handle(conversationKey, content.text, parsed, userId, this.#ownerOf(conversationKey))) return
+    if (this.navigation && !direct && (this.interactions.waitingCount(conversationKey) ||
+        /确认发送\s*[0-9０-９]/u.test(content.text) || parseApprovalReply(content.text) === 'allow')) {
+      await this.deliver(conversationKey, '请单独发送文字回答。引用、语音或附件不能批准操作。')
       return
     }
 
@@ -603,6 +629,10 @@ export class WechatBridge {
     // The reply was not recognised as an answer. It still goes to the agent, but the
     // user is told once that the pending question is unanswered — otherwise their
     // "answer" silently becomes an ordinary message and the turn waits forever.
+    if (this.navigation && parseApprovalReply(content.text) === 'allow') {
+      await this.deliver(conversationKey, '没有可由这条消息批准的操作。')
+      return
+    }
     const hint = this.interactions.hintFor(conversationKey)
     if (hint) await this.deliver(conversationKey, hint)
 
@@ -644,7 +674,13 @@ export class WechatBridge {
       return
     }
 
-    const parsed = parseCommand(content.text)
+    if (!parsed && this.navigation) {
+      const receipt = this.navigation.prepareAttachments(conversationKey, content, direct)
+      if (receipt) {
+        await this.deliver(conversationKey, receipt)
+        return
+      }
+    }
     if (!parsed) await this.#maybeWelcome(conversationKey, userId)
     if (parsed) {
       const context = await this.#commandContext(conversationKey, userId)
@@ -663,7 +699,7 @@ export class WechatBridge {
       return
     }
 
-    await this.#chain(conversationKey, async () => {
+    const submit = async () => {
       let opened
       try {
         opened = await this.ensureAgent(conversationKey, userId)
@@ -672,9 +708,10 @@ export class WechatBridge {
         const detail = error?.message ?? String(error)
         this.logger.error?.(`could not open a session for ${conversationKey}: ${detail}`)
         this.store.noteError(`无法创建会话：${detail}`)
+        const guidance = error?.keepBinding || error?.code === 'DESKTOP_PROJECT_AMBIGUOUS' || error?.code === 'DESKTOP_PROJECT_CHANGED'
+          ? detail : `无法继续当前 Codex 聊天：${detail}\n可发送“有哪些项目”检查项目，或发送“开始新对话”另开聊天。`
         await this.deliver(
-          conversationKey,
-          `❌ 无法继续当前 Codex 聊天：${detail}\n可发送“有哪些项目”检查项目，或发送“开始新对话”另开聊天。`,
+          conversationKey, '❌ ' + guidance,
         ).catch((deliveryError) => this.logger.warn?.(`could not report the failure: ${deliveryError?.message ?? deliveryError}`))
         await this.store.saveState()
         return
@@ -711,11 +748,27 @@ export class WechatBridge {
       // deadline: a message still waiting its turn has nothing to time out, and
       // a long predecessor must not make it look stuck.
       if (queue.length === 1) this.#armTurnTimeout(pending)
-      agent.followup(createTextUserMessage(content.text, content.files))
+      try {
+        const input = createTextUserMessage(content.text, content.files)
+        if (this.navigation) agent.followup(input, this.navigation.tracking(conversationKey, pending.id, content.text, agent))
+        else agent.followup(input)
+      } catch (error) {
+        const index = queue.indexOf(pending)
+        if (index >= 0) queue.splice(index, 1)
+        if (queue.length === 0) this.#pending.delete(sessionId)
+        if (pending.timeoutTimer) clearTimeout(pending.timeoutTimer)
+        this.#stopTyping(pending)
+        this.logger.warn?.('WeChat followup refused by host')
+        await this.deliver(conversationKey, error?.message === '消息队列已满'
+          ? '消息队列已满，本次未排队。' : '聊天连接已变化，本次未提交。请查看任务状态。')
+        return
+      }
       this.logger.info?.(
         `turn queued for ${conversationKey} on ${sessionId} (${content.text.length} chars, queue ${queue.length})`,
       )
-    })
+    }
+    if (this.navigation) await submit()
+    else await this.#chain(conversationKey, submit)
   }
 
   /**
@@ -732,7 +785,7 @@ export class WechatBridge {
         welcomeText({
           config: this.config,
           current: {
-            workspace: await this.#workspaceFor(conversationKey),
+            workspace: this.navigation ? this.navigation.currentLabel(conversationKey) : await this.#workspaceFor(conversationKey),
             model: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : options?.provider && options?.model ? `${options.provider}/${options.model}` : null,
             reasoning: service(this.ctx, 'backendCapabilities')?.settingsManagedByDesktop ? '由桌面端管理' : options?.reasoningEffort ?? null,
           },
@@ -755,6 +808,7 @@ export class WechatBridge {
     const items = Array.isArray(message.item_list) ? message.item_list : []
     const texts = []
     const files = []
+    let mediaFailed = false
     let quote = ''
 
     for (const item of items) {
@@ -784,7 +838,9 @@ export class WechatBridge {
             logger: this.logger,
           })
           if (file) files.push(file)
+          if (!file || file.decrypted === false) mediaFailed = true
         } catch (error) {
+          mediaFailed = true
           this.logger.warn?.(`failed to fetch inbound media: ${error?.message ?? error}`)
           texts.push(`（收到一个附件，但下载失败：${error?.message ?? error}）`)
         }
@@ -798,7 +854,7 @@ export class WechatBridge {
       imageUrl: (file) => (typeof this.mediaLinker === 'function' ? this.mediaLinker(file) : null),
     })
     if (fileNote) parts.push(fileNote)
-    return { text: parts.join('\n\n').trim(), files }
+    return { text: parts.join('\n\n').trim(), files, mediaFailed, hasInstruction: texts.some(t => t.trim()) }
   }
 
   // -------------------------------------------------------------------------
@@ -838,12 +894,13 @@ export class WechatBridge {
    */
   async ensureAgent(conversationKey, userId) {
     const registry = this.agents
+    const selected = this.navigation?.target(conversationKey)
     if (!registry) throw new Error('dsh-wechat: the agents service is unavailable in this profile')
 
     // A session archived from the DSH GUI rejects every step, so the binding has
     // to move on before the user's next message is wasted on a blocked turn.
     const stale = this.store.sessionFor(conversationKey)
-    if (stale && this.isArchived(stale)) {
+    if (!selected && stale && this.isArchived(stale)) {
       this.logger.info?.(`session ${stale} was archived in DSH; starting a fresh one for ${conversationKey}`)
       await this.#releaseSession(conversationKey, stale)
       await this.deliver(
@@ -867,31 +924,40 @@ export class WechatBridge {
         const presetId = await this.resolveAgentPreset()
         const handleResumed = await registry.resume({
           resumeSessionId: boundSessionId,
+          ...(selected?.nativeProjectId ? { nativeProjectId:selected.nativeProjectId } : {}),
           ...(this.#agentOptions(conversationKey) ? { agentOptions: this.#agentOptions(conversationKey) } : {}),
           // A resumed conversation gets its tools back the same way a new one does.
           setup: async (agentCtx) => {
             await this.#mountPreset(agentCtx, presetId)
           },
         })
+        if (this.navigation && (this.store.sessionFor(conversationKey) !== boundSessionId ||
+            this.navigation.target(conversationKey).nativeProjectId !== selected.nativeProjectId)) {
+          throw new Error('聊天或项目已变化，请重新选择')
+        }
         this.#track(handleResumed, conversationKey)
         this.logger.info?.(`resumed session ${boundSessionId} for ${conversationKey}`)
         return { agent: handleResumed.agent, sessionId: boundSessionId, created: false }
       } catch (error) {
         this.logger.warn?.(`failed to resume session ${boundSessionId}; keeping the original binding: ${error?.message ?? error}`)
-        const refused = new Error(`无法继续原聊天，绑定保持不变：${error?.message ?? error}。请等待原客户端空闲后重试，或明确发送「开始新对话」。`, { cause: error })
-        if (error?.code) refused.code = error.code
-        throw refused
+        const reason = error?.reason === 'ACTIVE_WRITER'
+          ? '原聊天被其他客户端占用。请在原客户端释放这条聊天后重试，或发“开始新对话”在当前项目另开聊天。'
+          : `无法接入原聊天。${error?.message ?? error}。请检查原聊天，或发“开始新对话”。`
+        throw Object.assign(new Error(reason + '\n已保留原绑定，本次需求未提交。', {cause:error}), {
+          keepBinding:true, code:error?.code, reason:error?.reason,
+        })
       }
     }
 
     const sessionId = newSessionId()
-    const cwd = await this.#workspaceFor(conversationKey)
+    const cwd = selected?.path ?? await this.#workspaceFor(conversationKey)
     const presetId = await this.resolveAgentPreset()
     const handle = await registry.create({
       sessionId,
       // The header seeds the `agentPreset` projection, so the GUI shows which
       // preset the session runs even before the first selection event.
-      meta: { cwd, ...(presetId ? { agentPreset: presetId } : {}) },
+      meta: { cwd, ...(selected?.nativeProjectId ? {nativeProjectId:selected.nativeProjectId} : {}),
+        ...(presetId ? { agentPreset: presetId } : {}) },
       ...(this.#agentOptions(conversationKey) ? { agentOptions: this.#agentOptions(conversationKey) } : {}),
       // Setup is the only place a preset can be composed onto an unpublished agent.
       setup: async (agentCtx) => {
@@ -1198,7 +1264,7 @@ export class WechatBridge {
     // otherwise be collected as if it were this message's answer.
     const frameTurn = frame.turn ?? payload?.turn
     if (pending.turn === null) {
-      if (this.#runningTurn.has(sessionId)) return
+      if (this.navigation || this.#runningTurn.has(sessionId)) return
     } else if (frameTurn !== undefined && frameTurn !== pending.turn) {
       return
     }
@@ -1257,6 +1323,26 @@ export class WechatBridge {
     }
 
     const queue = this.#pending.get(sessionId)
+    if (this.navigation && event.type === 'queue/dropped') {
+      const ids = new Set(event.data.ids)
+      const removed = (queue ?? []).filter(p => p.turn === null && ids.has(p.id))
+      if (removed.length) {
+        const kept = queue.filter(p => !removed.includes(p))
+        if (kept.length) this.#pending.set(sessionId, kept)
+        else this.#pending.delete(sessionId)
+        for (const p of removed) {
+          clearTimeout(p.timeoutTimer)
+          this.#stopTyping(p)
+        }
+        this.deliver(removed[0].conversationKey, removed.length + ' 条排队消息未提交，不会自动重发。')
+          .catch(() => this.logger.warn?.('failed to report discarded queue'))
+      }
+      return
+    }
+    if (this.navigation && event.data?.origin && event.data.origin !== 'wechat') {
+      void this.#work(() => this.#followTurn(sessionId, event, true))
+      return
+    }
     if (!queue || queue.length === 0) {
       // A turn nobody from WeChat asked for: deliver it only if this chat follows
       // the session (/listen). Fire and forget — it must not block the event path.
@@ -1266,6 +1352,7 @@ export class WechatBridge {
     }
     const pending = queue[0]
 
+    if (this.navigation && event.data?.requestId !== pending.id) return
     if (event?.type === 'turn/start') {
       // Name the turn: every later `turn/end` is matched on this number, so an
       // unrelated turn on the same session (the GUI shares it) cannot consume a
@@ -1295,6 +1382,14 @@ export class WechatBridge {
     }
 
     if (event?.type === 'tool/call' && this.config.progress !== 'off' && this.config.showToolProgress) {
+      if (pending.turn === null || event.data?.turn !== pending.turn) return
+      if (this.navigation) {
+        // One brief update per turn. Detailed mode still deduplicates repeated native events.
+        if (this.config.progress === 'brief' && pending.progressSent) return
+        const id = event.data.callId
+        if (id && pending.toolIds?.has(id)) return
+        if (id && pending.progressSent < 12) (pending.toolIds ??= new Set()).add(id)
+      }
       const PROGRESS_CAP = 12
       if (pending.progressSent >= PROGRESS_CAP) {
         if (pending.progressSent === PROGRESS_CAP) {
@@ -1309,7 +1404,9 @@ export class WechatBridge {
       } catch {
         // Keep the raw string when the model emitted partial JSON.
       }
-      const line = toolProgressLine(event.data?.name ?? 'tool', args)
+      const waiting = this.navigation ? queue.filter(entry => entry.turn === null).length : 0
+      const line = toolProgressLine(event.data?.name ?? 'tool', args) +
+        (waiting ? '（当前任务，另有 ' + waiting + ' 条消息排队）' : '')
       pending.progressSent += 1
       pending.lastTool = event.data?.name ?? 'tool'
       this.deliver(pending.conversationKey, line).catch((error) =>
@@ -1588,7 +1685,7 @@ export class WechatBridge {
       }
     }
     await this.store.saveState()
-    return sent
+    return options.requireComplete && failed > 0 ? 0 : sent
   }
 
   /**
@@ -1637,6 +1734,24 @@ export class WechatBridge {
     const owners = [this.config.ownerUserId, ...(this.store?.botIds ?? []).map((id) => this.store.credentialsFor(id)?.ownerUserId)]
     if (target && owners.includes(target)) return true
     return this.config.allowedUserIds.includes(target)
+  }
+
+  // Owner-only retrieval can work without a Codex chat. Pin the actual bot,
+  // credential record, client and sender instead of trusting a caller's recipient.
+  captureOwnerRoute(key, owner) {
+    const bot = this.#botOf(key)
+    const record = this.store.credentialsFor(bot)
+    const client = this.#clientFor(bot)
+    const validate = () => {
+      if (!bot || !record || !client || !owner || owner !== userIdOf(key) ||
+          (bot !== this.store.primaryBotId && !this.#clients.has(bot)) ||
+          record.ownerUserId !== owner || this.#ownerOf(key) !== owner ||
+          this.#botOf(key) !== bot || this.store.credentialsFor(bot) !== record ||
+          this.#clientFor(bot) !== client || !this.store.isConnected(bot) ||
+          !this.store.contextTokenFor(owner, bot)) throw new Error('微信本人会话或连接已变化')
+    }
+    validate()
+    return validate
   }
 
   // Capture routing identity before the owner sees an outbound-file approval.
@@ -1839,6 +1954,30 @@ export class WechatBridge {
       connected: this.store?.isConnected?.(this.#botOf(conversationKey)) || this.connected,
       botId: this.#botOf(conversationKey),
       stats: this.store.state.stats,
+    }
+  }
+
+  selectionBusy(key) {
+    const id = this.store.sessionFor(key)
+    const agent = id && this.agents?.get(id)
+    return Boolean(this.interactions.waitingCount(key) || this.#pending.get(id)?.length ||
+      agent?.active || agent?.queue?.length || agent?.settingsUpdate)
+  }
+
+  async commitSelection(key, selection) {
+    const old = this.store.sessionFor(key)
+    await this.store.commitSelection(key, selection, () => this.selectionBusy(key))
+    this.navigation?.reset(key)
+    if (!old || selection.sessionId === old) return
+    const handle = this.#handles.get(old)
+    this.#handles.delete(old)
+    this.#chatOf.delete(old)
+    this.#lastActivity.delete(old)
+    this.#followBuffers.delete(old)
+    // Never interrupt work started on the desktop during the state write.
+    if (handle && !handle.agent?.active && !handle.agent?.queue?.length) {
+      try { await handle.dispose() }
+      catch { this.logger.warn?.('released binding, but idle handle cleanup failed') }
     }
   }
 
@@ -2115,6 +2254,9 @@ export class WechatBridge {
     const { sessionId } = await this.ensureAgent(conversationKey, this.store.ownerUserId ?? userIdOf(conversationKey) ?? conversationKey)
     const live = service(this.ctx, 'sessions')?.get?.(sessionId)
     if (!live) throw new Error(`读不到会话 ${sessionId}（可能刚被回收，再发一条消息后重试）`)
+    if (this.navigation && (this.selectionBusy(conversationKey) || this.store.sessionFor(conversationKey) !== sessionId)) {
+      throw new Error('任务运行中或聊天已变化，权限未修改')
+    }
     const before = service_.current?.(live) ?? null
     await service_.set(live, name)
     const after = service_.current?.(live) ?? null
@@ -2162,7 +2304,12 @@ export class WechatBridge {
    */
   watchesInteraction(sessionId) {
     const conversationKey = this.conversationForSession(sessionId)
-    return conversationKey ? this.store.isFollowing(conversationKey) : false
+    if (!conversationKey || !this.store.isFollowing(conversationKey)) return false
+    if (!this.navigation) return true
+    try {
+      this.navigation.target(conversationKey)
+      return this.store.sessionFor(conversationKey) === this.#rootSessionIdOf(sessionId)
+    } catch { return false }
   }
 
   /**
@@ -2174,8 +2321,8 @@ export class WechatBridge {
    * @param {object} event - the session event.
    * @returns {Promise<void>}
    */
-  async #followTurn(sessionId, event) {
-    if ((this.#pending.get(sessionId)?.length ?? 0) > 0) {
+  async #followTurn(sessionId, event, otherClient = false) {
+    if (!otherClient && (this.#pending.get(sessionId)?.length ?? 0) > 0) {
       this.#followBuffers.delete(sessionId)
       return
     }
@@ -2203,17 +2350,18 @@ export class WechatBridge {
     if (event?.type !== 'turn/end') return
     const buffer = this.#followBuffers.get(sessionId)
     this.#followBuffers.delete(sessionId)
+    if (this.navigation && !this.watchesInteraction(sessionId)) return
     const reason = event.data?.reason?.kind ?? 'completed'
     const text = buffer?.text?.trim() ?? ''
     if (text.length === 0 && reason === 'completed') {
       this.logger.debug?.(`followed turn ${event.data?.turn} in ${sessionId} produced no text; nothing to forward`)
       return
     }
-    // No prefix: the chat follows exactly one session, so there is nothing to attribute.
-    // (An earlier `📥 其他客户端在会话 …xxxxxxxx 里跑完了一轮：` header was dropped by
-    // request — it made every followed answer look like a forwarded notice.)
+    // In mixed-client queues keep the desktop result distinct from a WeChat reply.
+    const prefix = otherClient && this.#pending.get(sessionId)?.length
+      ? (event.data?.origin === 'desktop' ? '【桌面】' : '【网页】') : ''
     const body = text.length > 0 ? normalizeAnswer(text) : `（这一轮结束了，没有文本输出：${reason}）`
-    await this.deliver(conversationKey, body).catch((error) =>
+    await this.deliver(conversationKey, prefix + body).catch((error) =>
       this.logger.warn?.(`followed delivery failed: ${error?.message ?? error}`),
     )
   }
@@ -2644,6 +2792,7 @@ export class WechatBridge {
 
   /** Dispose every agent this bridge created (plugin unload). */
   async disposeAll() {
+    this.navigation?.dispose()
     if (this.#idleSweep) {
       clearInterval(this.#idleSweep)
       this.#idleSweep = null

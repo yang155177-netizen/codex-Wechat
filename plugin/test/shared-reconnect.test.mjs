@@ -100,3 +100,20 @@ test('reconnect refreshes old partial history while retaining notifications from
   rpc.readGate=async()=>{await rpc.emit('turn/started',{threadId:'native',turn:{id:'next'}});await rpc.emit('item/completed',{threadId:'native',turnId:'next',item:{id:'a2',type:'agentMessage',text:'new connection live event'}})}
   await rpc.connect();assert.equal(agent.messages[0].content[0].text,'new connection live event')
 })
+
+test('reconnect refreshes paginated history locally without replaying a native turn',async t=>{
+  const {host,rpc,calls}=await fixture(t)
+  const threads=host.catalog.threads
+  host.catalog.threads=()=>threads().map(r=>({...r,historyMode:'paginated'}))
+  let latest='first'
+  host.catalog.readMessages=()=>[{role:'assistant',text:latest}]
+  const {agent}=await host.resume({resumeSessionId:'native'})
+  assert.equal(agent.messages[0].content[0].text,'first')
+  await rpc.drop()
+  latest='completed offline'
+  await rpc.connect()
+  assert.equal(host.live.get('native'),agent)
+  assert.equal(agent.messages.at(-1).content[0].text,'completed offline')
+  assert.equal(calls.filter(c=>c.method==='thread/read'&&!c.params.includeTurns).length,2)
+  assert.ok(!calls.some(c=>c.method==='turn/start'))
+})

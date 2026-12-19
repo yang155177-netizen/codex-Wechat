@@ -36,7 +36,7 @@ export class DesktopRpc extends CodexRpc {
         });
         request.end();
       });
-      const result=await this._request('initialize',{clientInfo:{name:'codex_wechat_auxiliary',version:'0.7.0'},capabilities:{experimentalApi:true}});
+      const result=await this._request('initialize',{clientInfo:{name:'codex_wechat_auxiliary',version:'0.9.2'},capabilities:{experimentalApi:true}});
       if(this.closed)throw this.failure??Error('Desktop bridge closed during initialization');
       const absolute=value=>typeof value==='string'&&value.length<=32767&&!value.includes('\0')&&path.isAbsolute(value);
       this.desktopLaunch=absolute(runtime.desktopExecutable)&&(runtime.desktopUserData===undefined||absolute(runtime.desktopUserData))?

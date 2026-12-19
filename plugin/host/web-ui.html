@@ -21,12 +21,95 @@ function button(label,handler,style='secondary'){const b=document.createElement(
 function text(tag,value,cls){const el=document.createElement(tag);el.textContent=value??'';if(cls)el.className=cls;return el}
 async function bots(){try{const data=await api('/dsh-wechat/api/status');$('bots').replaceChildren();for(const bot of data.bots??[]){const item=text('div','','bot');item.append(text('strong',bot.label||bot.botId),text('div',bot.connected?'已连接':'未连接','muted'));item.append(button('重命名',async()=>{const label=prompt('机器人名称',bot.label??'');if(label!==null){await api('/dsh-wechat/api/rename?bot='+encodeURIComponent(bot.botId)+'&label='+encodeURIComponent(label),{});await bots()}}),button('解除绑定',async()=>{if(confirm('解除这个机器人的绑定？')){await api('/dsh-wechat/api/logout?bot='+encodeURIComponent(bot.botId),{});await bots()}},'danger'));$('bots').append(item)}const connected=data.connected||(data.bots??[]).some(bot=>bot.connected);$('loginStatus').textContent=data.adding?('正在添加绑定'+(data.label?'：'+data.label:'')):connected?'当前微信已连接':data.loggedIn||(data.bots??[]).length?'已绑定，当前未连接':data.hasQr?'等待微信扫码绑定':'尚未绑定机器人';$('previousError').hidden=!data.lastError;$('previousError').textContent=data.lastError?'历史记录（不代表当前连接失败）：'+data.lastError:'';$('addBot').disabled=Boolean(data.adding);$('refreshQr').disabled=!data.adding;$('errors').disabled=false;$('qr').style.display=data.qrUrl?'block':'none';if(data.qrUrl&&$('qr').getAttribute('src')!==data.qrUrl)$('qr').src=data.qrUrl}catch(e){if(e.status===404){$('previousError').hidden=true;$('previousError').textContent='';$('loginStatus').textContent='本次未启用微信入口。请确认微信入口与管理卡片已启用；修改微信配置后会在空闲时更新。';$('addBot').disabled=true;$('refreshQr').disabled=true;$('errors').disabled=true;$('qr').style.display='none'}else $('loginStatus').textContent='暂时无法获取当前连接状态：'+e.message}}
 async function settings(){const data=await api('/api/settings');sharedDesktop=Boolean(data.sharedDesktop);$('settings').textContent=JSON.stringify(data,null,2);$('desktopWarning').textContent=data.desktopConcurrency??'';$('configStatus').textContent=data.configuration?.message??'';$('projectNote').textContent=sharedDesktop?'将通过桌面端登记项目；首次使用文件夹时，桌面可能需要确认信任。':'仅登记到本组件，不修改外部 Codex 桌面项目列表。'}
-async function projects(){const result=await api('/api/projects');const list=Array.isArray(result)?result:result.projects??[];const old=$('projects').value;$('projects').replaceChildren(new Option('选择项目',''));for(const p of list)$('projects').add(new Option(p.name||p.title||p.cwd||p.path,p.cwd||p.path||p.root));if([...$('projects').options].some(o=>o.value===old))$('projects').value=old;else if(list.length===1)$('projects').selectedIndex=1;await chats()}
-async function chats(){const cwd=$('projects').value;if(!cwd){sessionId='';$('chats').replaceChildren(new Option('新建聊天',''));await loadHistory();return;}const result=await api('/api/chats?cwd='+encodeURIComponent(cwd));const list=Array.isArray(result)?result:result.chats??[];$('chats').replaceChildren(new Option('新建聊天',''));for(const chat of list)$('chats').add(new Option(chat.title||chat.name||chat.id,chat.id));if([...$('chats').options].some(o=>o.value===sessionId))$('chats').value=sessionId;else sessionId='';await loadHistory()}
+const projectChoices=new Map()
+let projectRequest=0,chatRequest=0,selectionRevision=0
+const rootKey=cwd=>/^[a-z]:[\\/]/i.test(cwd)?cwd.toLowerCase().replaceAll('/','\\'):cwd
+const projectKey=(cwd,id)=>id?JSON.stringify([id,rootKey(cwd)]):cwd
+async function projects(preferred,revision=selectionRevision){
+  const request=++projectRequest
+  const result=await api('/api/projects')
+  if(request!==projectRequest)return
+  if(revision!==selectionRevision)preferred=undefined
+  const list=Array.isArray(result)?result:result.projects??(result.path?[result]:[])
+  const select=$('projects'),previous=select.value
+  const wanted=preferred?projectKey(preferred.path??preferred.cwd,preferred.nativeProjectId):previous
+  projectChoices.clear()
+  select.replaceChildren(new Option('选择项目',''))
+  const rows=list.map(p=>({name:p.name||p.title||p.cwd||p.path,cwd:p.cwd||p.path||p.root,nativeProjectId:p.nativeProjectId}))
+  for(const row of rows){
+    const {name,cwd,nativeProjectId}=row,key=projectKey(cwd,nativeProjectId)
+    const shared=rows.filter(p=>rootKey(p.cwd)===rootKey(cwd))
+    const sameName=rows.filter(p=>p.name===name)
+    let label=sameName.length>1?name+' · '+cwd:name
+    if(shared.filter(p=>p.name===name).length>1)label+=' · '+nativeProjectId
+    select.add(new Option(label,key))
+    projectChoices.set(key,{cwd,nativeProjectId,shared:shared.length>1})
+  }
+  select.value=projectChoices.has(wanted)?wanted:''
+  if(!selectionRevision&&!previous&&!preferred&&rows.length===1)select.selectedIndex=1
+  if(previous!==select.value||preferred)clearChat()
+  await chats()
+}
+function clearChat(){
+  selectionRevision++
+  sessionId=''
+  $('chats').replaceChildren(new Option('新建聊天',''))
+  $('chats').value=''
+  $('history').replaceChildren()
+}
+async function chats(){
+  const request=++chatRequest,key=$('projects').value,project=projectChoices.get(key)
+  if(!project){clearChat();await loadHistory();return}
+  const {cwd,nativeProjectId,shared}=project
+  const query='?cwd='+encodeURIComponent(cwd)+(nativeProjectId?'&nativeProjectId='+encodeURIComponent(nativeProjectId):'')
+  const result=await api('/api/chats'+query)
+  if(request!==chatRequest||key!==$('projects').value)return
+  const list=Array.isArray(result)?result:result.chats??[]
+  const select=$('chats')
+  select.replaceChildren(new Option('新建聊天',''))
+  for(const chat of list){
+    const prefix=!chat.nativeProjectId&&(shared||chat.unassigned)?'历史未分配 · ':''
+    select.add(new Option(prefix+(chat.title||chat.name||chat.id),chat.id))
+  }
+  if(![...select.options].some(o=>o.value===sessionId))sessionId=''
+  select.value=sessionId
+  await loadHistory()
+}
 async function loadHistory(){if(!sessionId){$('history').replaceChildren(text('p','发送消息开始新聊天。','muted'));return}const requestedSession=sessionId;const result=await api('/api/history?id='+encodeURIComponent(requestedSession));if(sessionId!==requestedSession)return;const list=Array.isArray(result)?result:result.messages??result.history??[];const nearBottom=$('history').scrollHeight-$('history').scrollTop-$('history').clientHeight<60;$('history').replaceChildren();for(const m of list){const content=typeof m.content==='string'?m.content:typeof m.text==='string'?m.text:JSON.stringify(m.content??m);const el=text('div','','message');el.append(text('strong',m.role==='user'?'你':m.role==='assistant'?'Codex':m.role||'记录'),text('div',content));$('history').append(el)}if(nearBottom)$('history').scrollTop=$('history').scrollHeight}
-async function pending(){const list=await api('/api/pending');const encoded=JSON.stringify(list);if(encoded===lastPending)return;lastPending=encoded;$('pending').replaceChildren();if(!list.length){$('pending').textContent='暂无待处理请求';return}for(const req of list){const card=text('div','','request');if(req.sessionId)card.append(text('div','所属聊天：'+req.sessionId,'muted'));card.append(text('h3',req.kind==='approval'?(req.toolName||'操作审批'):'需要补充的信息'),text('div','有效期至 '+new Date(req.expires).toLocaleTimeString(),'muted'));if(req.reason)card.append(text('pre',typeof req.reason==='string'?req.reason:JSON.stringify(req.reason,null,2)));const sendAnswer=async answer=>{await api('/api/answer',{id:req.id,answer});lastPending='';await pending()};if(req.kind==='approval'){card.append(button('允许本次',()=>sendAnswer('allowed-once'),''),button('拒绝',()=>sendAnswer('rejected'),'danger'),button('取消',()=>sendAnswer('cancelled')))}else{const fields=[];for(const q of req.questions??[]){const field=document.createElement('fieldset');field.append(text('legend',q.question||q.header||q.id));const choices=[];for(const [index,option]of(q.options??[]).entries()){const label=text('label','','choice');const input=document.createElement('input');input.type=q.multi_select?'checkbox':'radio';input.name=req.id+'-'+q.id;input.value=option.label;label.append(input,text('span',option.label+(option.description?' — '+option.description:'')));field.append(label);choices.push(input)}const custom=document.createElement('textarea');custom.placeholder=(q.options??[]).length?'补充说明或其他答案':'输入回答';field.append(custom);fields.push({q,choices,custom});card.append(field)}card.append(button('提交回答',()=>sendAnswer({answers:fields.map(({q,choices,custom})=>({id:q.id,selected:choices.filter(i=>i.checked).map(i=>i.value),...(custom.value.trim()?{custom:custom.value.trim()}:{})}))}),''))}$('pending').append(card)}}
-$('addBot').onclick=()=>api('/dsh-wechat/api/add',{}).then(bots).catch(notice);$('refreshQr').onclick=()=>api('/dsh-wechat/api/refresh',{}).then(bots).catch(notice);$('errors').onclick=async()=>{try{$('errorLog').hidden=!$('errorLog').hidden;if(!$('errorLog').hidden)$('errorLog').textContent=JSON.stringify(await api('/dsh-wechat/api/errors'),null,2)}catch(e){notice(e)}};$('projects').onchange=()=>{sessionId='';chats().catch(notice)};$('chats').onchange=()=>{sessionId=$('chats').value;loadHistory().catch(notice)};$('reloadChats').onclick=()=>chats().catch(notice);$('newChat').onclick=()=>{sessionId='';$('chats').value='';loadHistory()};$('stop').onclick=()=>{if(sessionId)api('/api/stop',{sessionId}).then(()=>notice('已请求停止')).catch(notice)};
-$('projectForm').onsubmit=async event=>{event.preventDefault();const path=$('projectPath').value.trim(),title=$('projectTitle').value.trim();if(!path||!title){notice('请填写项目名称和文件夹完整路径');return}$('registerProject').disabled=true;try{const project=await api('/api/projects',{path,title});sessionId='';await projects();$('projects').value=project.path??path;await chats();notice(sharedDesktop?'项目已登记到桌面。':'项目已登记到本组件。')}catch(e){notice(e)}finally{$('registerProject').disabled=false}};
-$('chatForm').onsubmit=async event=>{event.preventDefault();if(busy)return;if(!$('projects').value){notice('请先选择项目');return}const message=$('message').value.trim();if(!message)return;busy=true;$('send').disabled=true;try{const result=await api('/api/chat',{sessionId:sessionId||undefined,cwd:$('projects').value,text:message});sessionId=result.sessionId??result.id??sessionId;$('message').value='';await chats();await loadHistory();notice('')}catch(e){notice(e)}finally{busy=false;$('send').disabled=false}};
+async function pending(){const list=await api('/api/pending');const encoded=JSON.stringify(list);if(encoded===lastPending)return;lastPending=encoded;$('pending').replaceChildren();if(!list.length){$('pending').textContent='暂无待处理请求';return}for(const req of list){const card=text('div','','request');if(req.sessionId)card.append(text('div','所属聊天：'+req.sessionId,'muted'));card.append(text('h3',req.kind==='approval'?(req.toolName||'操作审批'):'需要补充的信息'),text('div','有效期至 '+new Date(req.expires).toLocaleTimeString(),'muted'));if(req.operation){const details=document.createElement('details');details.append(text('summary','核对完整参数'),text('pre',req.reason));card.append(text('pre',req.operation),details)}else if(req.reason)card.append(text('pre',typeof req.reason==='string'?req.reason:JSON.stringify(req.reason,null,2)));const sendAnswer=async answer=>{await api('/api/answer',{id:req.id,answer});lastPending='';await pending()};if(req.kind==='approval'){card.append(button('允许本次',()=>sendAnswer('allowed-once'),''),button('拒绝',()=>sendAnswer('rejected'),'danger'),button('取消',()=>sendAnswer('cancelled')))}else{const fields=[];for(const q of req.questions??[]){const field=document.createElement('fieldset');field.append(text('legend',q.question||q.header||q.id));const choices=[];for(const [index,option]of(q.options??[]).entries()){const label=text('label','','choice');const input=document.createElement('input');input.type=q.multi_select?'checkbox':'radio';input.name=req.id+'-'+q.id;input.value=option.label;label.append(input,text('span',option.label+(option.description?' — '+option.description:'')));field.append(label);choices.push(input)}const custom=document.createElement('textarea');custom.placeholder=(q.options??[]).length?'补充说明或其他答案':'输入回答';field.append(custom);fields.push({q,choices,custom});card.append(field)}card.append(button('提交回答',()=>sendAnswer({answers:fields.map(({q,choices,custom})=>({id:q.id,selected:choices.filter(i=>i.checked).map(i=>i.value),...(custom.value.trim()?{custom:custom.value.trim()}:{})}))}),''))}$('pending').append(card)}}
+$('addBot').onclick=()=>api('/dsh-wechat/api/add',{}).then(bots).catch(notice);$('refreshQr').onclick=()=>api('/dsh-wechat/api/refresh',{}).then(bots).catch(notice);$('errors').onclick=async()=>{try{$('errorLog').hidden=!$('errorLog').hidden;if(!$('errorLog').hidden)$('errorLog').textContent=JSON.stringify(await api('/dsh-wechat/api/errors'),null,2)}catch(e){notice(e)}};
+$('projects').onchange=()=>{clearChat();return chats().catch(notice)}
+$('chats').onchange=()=>{selectionRevision++;sessionId=$('chats').value;return loadHistory().catch(notice)}
+$('reloadChats').onclick=()=>projects().catch(notice)
+$('newChat').onclick=()=>{selectionRevision++;sessionId='';$('chats').value='';loadHistory()}
+$('stop').onclick=()=>{if(sessionId)api('/api/stop',{sessionId}).then(()=>notice('已请求停止')).catch(notice)}
+$('projectForm').onsubmit=async event=>{
+  event.preventDefault()
+  const revision=selectionRevision,path=$('projectPath').value.trim(),title=$('projectTitle').value.trim()
+  if(!path||!title){notice('请填写项目名称和文件夹完整路径');return}
+  $('registerProject').disabled=true
+  try{
+    const project=await api('/api/projects',{path,title})
+    await projects(project,revision)
+    notice(sharedDesktop?'项目已登记到桌面。':'项目已登记到本组件。')
+  }catch(e){notice(e)}finally{$('registerProject').disabled=false}
+};
+$('chatForm').onsubmit=async event=>{
+  event.preventDefault()
+  if(busy)return
+  const revision=selectionRevision,project=projectChoices.get($('projects').value)
+  if(!project){notice('请先选择项目');return}
+  const message=$('message').value.trim()
+  if(!message)return
+  busy=true;$('send').disabled=true
+  try{
+    const result=await api('/api/chat',{sessionId:sessionId||undefined,cwd:project.cwd,nativeProjectId:project.nativeProjectId,text:message})
+    if(revision!==selectionRevision)return
+    sessionId=result.sessionId??result.id??sessionId
+    if($('message').value.trim()===message)$('message').value=''
+    await chats()
+    notice('')
+  }catch(e){notice(e)}finally{busy=false;$('send').disabled=false}
+};
 (async()=>{try{if(location.hash){const token=decodeURIComponent(location.hash.slice(1));window.history.replaceState(null,'',location.pathname);await api('/api/login',{token})}await projects();await settings();ready=true;$('connection').textContent='已连接';await Promise.all([bots(),pending()]);setInterval(async()=>{if(!ready)return;try{await Promise.all([bots(),pending(),loadHistory(),settings()])}catch(e){notice(e)}},2500)}catch(e){$('connection').textContent='尚未登录';notice('请运行 scripts/open-page.ps1 重新打开私人页面。'+e.message)}})();
 </script></html>

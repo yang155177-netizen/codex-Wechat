@@ -151,3 +151,29 @@ test('async notification failure is contained and reported once',async t=>{
   await assert.rejects(rpc.request('go',{}, {timeoutMs:200}),/notification handler failed/)
   assert.equal(failures,1)
 })
+
+test('writer conflicts are classified without exposing native diagnostics',async t=>{
+  const {rpc}=fake("send({id:r.id,error:{code:-32600,message:r.params.msg}})")
+  t.after(()=>rpc.close());await rpc.start()
+  for (const [msg,locked] of [['thread fixture-42 already has an active writer',true],['private failure fixture-42',false]]) {
+    await assert.rejects(rpc.request('example',{msg}),error=>{
+      assert.equal(error.code,-32600)
+      assert.equal(error.reason==='ACTIVE_WRITER',locked)
+      assert.doesNotMatch(error.message+JSON.stringify(error),/fixture-42|private failure/)
+      return true
+    })
+  }
+})
+
+test('RPC rejections give a safe action and numeric code for the failed stage',async t=>{
+  const {rpc}=fake("send({id:r.id,error:{code:-32602,message:'private native failure fixture-99'}})")
+  t.after(()=>rpc.close());await rpc.start()
+  for(const [method,label] of [['thread/read','读取聊天'],['thread/start','创建聊天'],['thread/resume','恢复聊天'],['bridge/subscribe','订阅聊天']]){
+    await assert.rejects(rpc.request(method,{}),error=>{
+      assert.ok(error.message.includes(label))
+      assert.ok(error.message.includes('-32602'))
+      assert.doesNotMatch(error.message,/fixture-99|private|RPC/)
+      return true
+    })
+  }
+})

@@ -5,6 +5,10 @@ import path from 'node:path'
 const MAX_LINE = 2 * 1024 * 1024
 const MAX_BUFFERED_WRITE = 4 * 1024 * 1024
 const MAX_PENDING = 256
+const ACTIONS = new Map([
+  ['bridge/subscribe','订阅聊天'], ['thread/read','读取聊天'], ['thread/start','创建聊天'],
+  ['thread/resume','恢复聊天'], ['turn/start','提交任务'], ['turn/interrupt','停止任务'],
+])
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 const validId = id => typeof id === 'string' || Number.isSafeInteger(id)
 
@@ -109,7 +113,7 @@ export class CodexRpc {
       // Diagnostics can contain user data. Drain and discard; retain no raw stderr.
       child.stderr.on('data', data => { this.stderrBytes = Math.min(4 * 1024 * 1024, this.stderrBytes + data.length) })
       child.stderr.on('error', () => {})
-      await this._request('initialize', {clientInfo: {name: 'codex_wechat', version: '0.7.0'},
+      await this._request('initialize', {clientInfo: {name: 'codex_wechat', version: '0.9.2'},
         capabilities: {experimentalApi: true}}, {timeoutMs: 30_000})
       this._send({method: 'initialized'})
       this.ready = true
@@ -140,6 +144,10 @@ export class CodexRpc {
         clearTimeout(timer); signal?.removeEventListener('abort', abort)
         this.retired.add(id)
         if (this.retired.size > 1024) this.retired.delete(this.retired.values().next().value)
+        if (error?.message === 'Codex RPC request rejected' && ACTIONS.has(method)) {
+          error.message = 'Codex 拒绝' + ACTIONS.get(method) +
+            (Number.isInteger(error.code) ? '（错误码 ' + error.code + '）' : '')
+        }
         if (error) reject(error); else resolve(result)
       }
       const abort = () => settle(new Error('Codex request aborted'))
@@ -206,8 +214,13 @@ export class CodexRpc {
     }
     if (Object.hasOwn(message, 'error')) {
       const error = new Error('Codex RPC request rejected')
-      // Avoid copying arbitrary server diagnostics, which may contain private content.
+      // Never echo arbitrary native diagnostics, paths or thread identifiers.
       if (Number.isInteger(message.error?.code)) error.code = message.error.code
+      if (error.code === -32600 && typeof message.error?.message === 'string' &&
+          /^thread [\w-]+ already has an active writer\.?$/i.test(message.error.message)) {
+        error.reason = 'ACTIVE_WRITER'
+        error.message = '这条聊天正被其他客户端占用。请在原客户端释放聊天后重试，或发送“开始新对话”。'
+      }
       settle(error)
     } else settle(null, message.result)
   }

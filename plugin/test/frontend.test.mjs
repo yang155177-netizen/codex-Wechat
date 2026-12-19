@@ -87,3 +87,84 @@ test('project and chat selectors have exact explicit accessible labels',()=>{
   assert.match(html,/<label for="projects">项目<\/label>\s*<select id="projects"/)
   assert.match(html,/<label for="chats">聊天<\/label>\s*<select id="chats"/)
 })
+
+test('same root and multi-root project choices stay distinct across refresh and sends', async()=>{
+  const items=[
+    {nativeProjectId:'one',title:'Plan',path:'D:\\Demo'},
+    {nativeProjectId:'two',title:'Plan',path:'D:\\Demo'},
+    {nativeProjectId:'two',title:'Plan',path:'D:\\Other'},
+  ]
+  const app=ui({
+    '/api/projects':{body:items},
+    '/api/chats?cwd=D%3A%5CDemo&nativeProjectId=two':{body:[
+      {id:'b',nativeProjectId:'two',title:'design'}, {id:'legacy',title:'notes'},
+    ]},
+    '/api/chat':{body:{sessionId:'b'}},
+  })
+  await app.run('projects()')
+  const projects=app.get('projects'), chats=app.get('chats')
+  assert.equal(new Set(projects.options.map(o=>o.value)).size,4)
+  assert.equal(new Set(projects.options.map(o=>o.textContent)).size,4)
+  projects.selectedIndex=2
+  const picked=projects.value
+  await app.run('chats()')
+  assert.deepEqual(chats.options.map(o=>o.value),['','b','legacy'])
+  assert.match(chats.options[2].textContent,/历史未分配/)
+  items.reverse()
+  await app.run('projects()')
+  assert.equal(projects.value,picked)
+  app.get('message').value='new'
+  await app.get('chatForm').onsubmit({preventDefault(){}})
+  const request=app.calls.find(c=>c.url==='/api/chat')
+  assert.deepEqual(JSON.parse(request.options.body),{cwd:'D:\\Demo',nativeProjectId:'two',text:'new'})
+  assert.equal(chats.value,'b')
+  items.splice(0,2)
+  await app.run('projects()')
+  assert.equal(projects.value,'')
+  assert.equal(chats.value,'')
+})
+
+test('an older chat list cannot replace the active project after a quick switch', async()=>{
+  const app=ui({'/api/projects':{body:[
+    {nativeProjectId:'first',path:'/shared',title:'first'},
+    {nativeProjectId:'second',path:'/shared',title:'second'},
+  ]}})
+  await app.run('projects()')
+  await app.run("let finish; api=path=>path.includes('first')?new Promise(resolve=>finish=resolve):Promise.resolve([{id:'latest'}])")
+  app.get('projects').selectedIndex=1
+  const first=app.run('chats()')
+  app.get('projects').selectedIndex=2
+  await app.run('chats()')
+  assert.equal(app.run('typeof finish'),'function')
+  app.run("finish([{id:'late'}])")
+  await first
+  assert.deepEqual(app.get('chats').options.map(o=>o.value),['','latest'])
+})
+
+test('a late registration or send result cannot hijack a more recent selection',async()=>{
+  const rows=[{nativeProjectId:'a',path:'/shared',title:'A'},{nativeProjectId:'b',path:'/shared',title:'B'}]
+  const app=ui({'/api/projects':{body:rows}})
+  await app.run('projects()')
+  const select=app.get('projects')
+  select.selectedIndex=1
+  await select.onchange()
+  await app.run(`const original=api;let done;api=(path,body)=>body?new Promise(resolve=>done=resolve):original(path)`)
+  app.get('projectPath').value='/shared'
+  app.get('projectTitle').value='A'
+  const registration=app.get('projectForm').onsubmit({preventDefault(){}})
+  select.selectedIndex=2
+  const desired=select.value
+  await select.onchange()
+  app.run("done({nativeProjectId:'a',path:'/shared'})")
+  await registration
+  assert.equal(select.value,desired)
+  app.get('message').value='for B'
+  const send=app.get('chatForm').onsubmit({preventDefault(){}})
+  select.selectedIndex=1
+  await select.onchange()
+  app.get('message').value='for A'
+  app.run("done({sessionId:'belongs-to-b'})")
+  await send
+  assert.equal(app.get('chats').value,'')
+  assert.equal(app.get('message').value,'for A')
+})

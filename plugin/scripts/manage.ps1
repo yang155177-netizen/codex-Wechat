@@ -26,10 +26,15 @@ try {
     $nodeExe = Get-PluginNode
 
     if ($Action -eq 'install') {
-        $npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $npm) { throw '找不到 npm，请重新安装 Node.js。' }
-        & $npm.Source install --prefix $pluginRoot
-        if ($LASTEXITCODE -ne 0) { throw '依赖安装失败，请检查网络后重试。' }
+        $managed = Join-Path (Split-Path -Parent $pluginRoot) '.codex-wechat-install'
+        if (-not (Test-Path -LiteralPath $managed -PathType Leaf) -or
+            [IO.File]::ReadAllText($managed) -cne 'codex-wechat-managed-v1' -or
+            -not (Test-Path -LiteralPath (Join-Path $pluginRoot 'node_modules\qrcode\package.json'))) {
+            $npm = Get-Command npm.cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $npm) { throw '找不到 npm，请重新安装 Node.js。' }
+            & $npm.Source install --include=dev --ignore-scripts --no-audit --no-fund --prefix $pluginRoot
+            if ($LASTEXITCODE -ne 0) { throw '依赖安装失败，请检查网络后重试。' }
+        }
         if (Test-Path -LiteralPath $ConfigPath) {
             Write-Output '依赖已安装；保留已有私人配置。若要更换项目或设置，请编辑配置后重启。'
             exit 0

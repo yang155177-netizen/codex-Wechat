@@ -96,6 +96,10 @@ export function parseApprovalReply(text) {
  * @returns {string} the message to send.
  */
 export function formatApprovalPrompt(request) {
+  if (request?.operation) return [
+    '🔐 ' + request.operation,
+    '回复「查看完整参数」核对原文。单独回复「允许」「拒绝」或「取消」。',
+  ].join('\n')
   const lines = ['🔐 需要你确认一个操作']
   if (request?.toolName) lines.push(`工具：${request.toolName}`)
   // The reason arrives as a structure (the host ships `{ code, message }` and friends), so
@@ -377,6 +381,13 @@ export class InteractionRouter {
     return consumed !== false
   }
 
+  // Never advance FIFO, expose another conversation or resurrect an expired request.
+  approvalDetails(key) {
+    const head = this.pending.get(key)?.[0]
+    if (!head || head.settled || head.kind !== 'approval' || !head.ready()) return null
+    return head.details
+  }
+
   /** @returns {boolean} whether a conversation is waiting for an answer. */
   isWaiting(conversationKey) {
     const queue = this.pending.get(conversationKey)
@@ -509,6 +520,7 @@ export class InteractionRouter {
       // instantly must not race the registration.
       const drop = this.#push(conversationKey, {
         kind: 'approval',
+        details: readableReason(request?.displayReason ?? request?.reason),
         timeoutMs,
         ready: () => delivered,
         onReply: (text) => {

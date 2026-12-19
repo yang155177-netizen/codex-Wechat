@@ -18,7 +18,7 @@ import { apply } from '../vendor/dsh-wechat/lib/index.js'
 import { resolvePaths } from '../vendor/dsh-wechat/lib/store.js'
 import { normalizeConfig as normalizeWechatConfig } from '../vendor/dsh-wechat/lib/config.js'
 
-export const VERSION='0.7.0'
+export const VERSION='0.9.2'
 const outboundLimit=config=>config.wechat?.media?.maxOutboundBytes??50*1024*1024
 export function defaultStateDir(){return path.join(process.env.LOCALAPPDATA??path.join(homedir(),'.local','state'),'codex-Wechat-Plugin')}
 export function resolveConfig(input={}){
@@ -95,6 +95,31 @@ export async function createApplication(input={},dependencies={}){
       res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true}))
       setImmediate(()=>void close().catch(()=>{process.exitCode=1}))
     }})
+    // The installer has a separate authenticated, fail-closed stop path. Older
+    // versions must never interpret this request as an unconditional shutdown.
+    let preparingUpdate=false
+    ctx.get('webServer').register({kind:'prefix',path:'/api/prepare-update',handler:async(req,res)=>{
+      if(req.method!=='POST'){res.writeHead(405);res.end();return}
+      const busy=()=>closing||!host||host.closed||host.pluginTransition.active||host.isPluginBusy()||web.hasPending
+      const refuse=()=>{res.writeHead(409);res.end()}
+      if(preparingUpdate||busy()||plugin?.isBusy())return refuse()
+      preparingUpdate=true
+      const old=plugin
+      try {
+        if(old&&!await old.quiesce(busy))return refuse()
+        if(busy()||old!==plugin||old?.isBusy()){
+          if(old===plugin&&!closing)await old?.resumeIngress()
+          return refuse()
+        }
+        // An idle shared host may be offline because the user exited the desktop to upgrade.
+        try{host.beginPluginShutdown()}catch{
+          if(old===plugin&&!closing)await old?.resumeIngress()
+          return refuse()
+        }
+        res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({ok:true}))
+        setImmediate(()=>void close().catch(()=>{process.exitCode=1}))
+      }finally{preparingUpdate=false}
+    }})
     const desktopProjects=rpc.ownsBackend===false?new DesktopProjects({catalog,getConnection:()=>({
       ready:rpc.ready,generation:rpc.generation??0,...(rpc.current?.desktopLaunch??rpc.desktopLaunch??{}),
     })}):null
@@ -118,7 +143,7 @@ export async function createApplication(input={},dependencies={}){
         isAvailable:()=>pluginHealthy,
         normalize:value=>resolveConfig(dependencies.forceNoWechat?{...value,wechat:false}:value),
         apply:async(next,{signal,stillCurrent})=>{
-          const busy=()=>host.closed||!host.available||host.isPluginBusy()||Boolean(plugin?.isBusy())
+          const busy=()=>preparingUpdate||host.closed||!host.available||host.isPluginBusy()||Boolean(plugin?.isBusy())
           if(signal.aborted||busy())return false
           if(plugin&&!await plugin.quiesce(()=>host.isPluginBusy()))return false
           // Revalidate after stopping ingress; a newer file or native turn wins.

@@ -24,6 +24,11 @@ function absolute(value) {
   return path.resolve(text);
 }
 const pathKey=value=>process.platform==='win32'?value.toLowerCase():value;
+function workspaceSessions(threads,root,nativeProjectId) {
+  // Older chats have only a cwd. Keep those visible without inventing a project ID.
+  const key=pathKey(root);
+  return threads.filter(t=>pathKey(t.cwd)===key&&(!t.nativeProjectId||t.nativeProjectId===nativeProjectId)).map(t=>t.id);
+}
 function within(parent,child) {
   const relative=path.relative(parent,child);
   return relative==='' || (!relative.startsWith('..'+path.sep) && relative!=='..' && !path.isAbsolute(relative));
@@ -121,9 +126,11 @@ export class CodexCatalog {
         if(typeof row.id!=='string' || row.id.length>200 || typeof row.title!=='string'
            || /[\x00-\x1f]/.test(row.id)) continue;
         let root; try { root=directory(row.cwd); } catch { continue; }
-        if(row.project_id && !projectRoots.get(row.project_id)?.includes(pathKey(root))) continue;
+        if(row.project_id!=null && (typeof row.project_id!=='string'||!row.project_id||/[\x00-\x1f]/.test(row.project_id)||
+           !projectRoots.get(row.project_id)?.includes(pathKey(root)))) continue;
         if(selected && pathKey(root)!==pathKey(selected)) continue;
         result.push({id:row.id,cwd:root,title:row.title.replace(/[\x00-\x1f\x7f]+/g,' ').trim().slice(0,300),createdAt:row.created_at??null,
+          ...(row.project_id?{nativeProjectId:row.project_id}:{}),
           updatedAt:row.updated_at,archived:Boolean(row.archived),parentSession:row.attached_thread_parent_id??null,
           historyMode:row.history_mode??'legacy',rolloutPath:row.rollout_path});
         if(result.length>=MAX_THREADS) break;
@@ -148,23 +155,17 @@ export class CodexCatalog {
 
   projects() {
     try {
-      const result=[],state=this._state(),threads=this._metadata();
-      const add=(id,title,raw,nativeProjectId)=>{
+      const threads=this._metadata();
+      const result=this._nativeProjects(threads).map(({rootCount,...row})=>row);
+      // Local registrations and cwd-only entries are fallbacks for roots not on the desktop.
+      const add=(id,title,raw)=>{
         if(typeof title!=='string' || !title.trim() || /[\x00-\x1f]/.test(title)) return;
         let root; try { root=directory(raw); } catch { return; }
         if(result.some(p=>pathKey(p.path)===pathKey(root)) || result.length>=MAX_PROJECTS) return;
-        result.push({id:String(id),path:root,title:title.slice(0,200),...(nativeProjectId?{nativeProjectId}:{}),sessionIds:threads.filter(t=>pathKey(t.cwd)===pathKey(root)).map(t=>t.id)});
+        result.push({id:String(id),path:root,title:title.slice(0,200),sessionIds:workspaceSessions(threads,root)});
       };
-      if(state) this._read(state,db=>{
-        const tables=db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('projects','project_roots')").all();
-        if(tables.length!==2) return;
-        const rows=db.prepare(`SELECT p.id,substr(p.name,1,200) AS name,
-          CASE WHEN length(r.path)<=4096 THEN r.path ELSE NULL END AS path FROM projects p
-          JOIN project_roots r ON r.project_id=p.id ORDER BY p.name,p.id,r.position LIMIT ?`).all(MAX_PROJECTS);
-        for(const row of rows) add(row.id,row.name,row.path,row.id);
-      });
       for(const row of this._registrations()) add(row.id,row.title,row.path);
-      for(const thread of threads) add('cwd-'+createHash('sha256').update(pathKey(thread.cwd)).digest('hex').slice(0,24),path.basename(thread.cwd),thread.cwd);
+      for(const thread of threads) if(!thread.nativeProjectId) add('cwd-'+createHash('sha256').update(pathKey(thread.cwd)).digest('hex').slice(0,24),path.basename(thread.cwd),thread.cwd);
       return result;
     } catch { throw unavailable(); }
   }
@@ -177,33 +178,40 @@ export class CodexCatalog {
     return {path:root,title:title.trim()};
   }
 
-  // Keep native identity here: the legacy directory list intentionally deduplicates paths.
-  // Never use that list to select a native project when two projects share a root.
-  nativeProjects() {
+  nativeProjects() { return this._nativeProjects(this._metadata()); }
+
+  // A project can have several roots and a root can have several projects.
+  _nativeProjects(threads) {
     const state=this._state();if(!state)return [];
     const rows=this._read(state,db=>{
       if(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('projects','project_roots')").all().length!==2)return [];
-      return db.prepare(`SELECT p.id,substr(p.name,1,200) AS name,
+      return db.prepare(`SELECT CASE WHEN length(CAST(p.id AS BLOB))<=200 THEN p.id END AS id,substr(p.name,1,200) AS name,
         CASE WHEN length(r.path)<=4096 THEN r.path ELSE NULL END AS path,
         (SELECT count(*) FROM project_roots roots WHERE roots.project_id=p.id) AS rootCount
         FROM projects p JOIN project_roots r ON r.project_id=p.id
         ORDER BY p.name,p.id,r.position LIMIT ?`).all(MAX_PROJECTS+1);
     });
     if(rows.length>MAX_PROJECTS)throw unavailable();
-    const threads=this._metadata(),result=[];
+    const result=[];
     for(const row of rows){
       if(typeof row.id!=='string'||!row.id||row.id.length>200||/[\x00-\x1f]/.test(row.id))throw unavailable();
       let validated;try{validated=this.validateWorkspace(row.path,row.name)}catch{continue;}
+      const key=pathKey(validated.path);
+      if(result.some(p=>p.nativeProjectId===row.id && pathKey(p.path)===key))continue;
       result.push({id:row.id,nativeProjectId:row.id,...validated,rootCount:row.rootCount,
-        sessionIds:threads.filter(t=>pathKey(t.cwd)===pathKey(validated.path)).map(t=>t.id)});
+        sessionIds:workspaceSessions(threads,validated.path,row.id)});
     }
     return result;
   }
 
-  findNativeProject(value) {
+  findNativeProject(value,nativeProjectId) {
     const root=directory(value),matches=this.nativeProjects().filter(p=>pathKey(p.path)===pathKey(root));
-    const identities=new Set(matches.map(p=>p.nativeProjectId));
-    if(identities.size>1)throw Object.assign(Error('该目录属于多个桌面项目，请在桌面端选择明确的项目。'),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
+    if(nativeProjectId!==undefined){
+      const match=matches.find(p=>p.nativeProjectId===nativeProjectId);
+      if(!match)throw Object.assign(Error('桌面项目已变化，请重新选择项目。'),{code:'DESKTOP_PROJECT_CHANGED'});
+      return match;
+    }
+    if(matches.length>1)throw Object.assign(Error('该目录属于多个桌面项目，请重新查看项目列表并按序号选择。'),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
     return matches[0]??null;
   }
 
@@ -220,7 +228,7 @@ export class CodexCatalog {
       noLinks(target,true);
       try { fs.writeFileSync(temporary,JSON.stringify(items,null,2),{flag:'wx',mode:0o600}); fs.renameSync(temporary,target); }
       finally { if(fs.existsSync(temporary)) fs.unlinkSync(temporary); }
-      return {...item,sessionIds:this._metadata({cwd:root}).map(t=>t.id)};
+      return {...item,sessionIds:workspaceSessions(this._metadata({cwd:root}),root)};
     } catch { throw unavailable(); }
   }
 

@@ -240,7 +240,7 @@ test('credentials and received media stay owner-only', async () => {
 
   const media = (await runtimeSources()).find((entry) => entry.file === path.join('lib', 'ilink', 'media.js')).code
   assert.match(media, /mkdir\(dir, \{ recursive: true, mode: 0o700 \}\)/)
-  assert.match(media, /writeFile\(target, plaintext, \{ mode: 0o600 \}\)/)
+  assert.match(media, /writeFile\(target, plaintext, \{ mode: 0o600, flag:'wx' \}\)/)
 })
 
 test('the plugin writes only inside its own state directory', async () => {

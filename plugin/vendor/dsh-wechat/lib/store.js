@@ -247,7 +247,7 @@ export class WechatStore {
     state.boots = Array.isArray(state.boots) ? state.boots : []
     state.errors = Array.isArray(state.errors) ? state.errors.filter((entry) => entry && typeof entry.message === 'string') : []
     state.cursor = typeof state.cursor === 'string' ? state.cursor : ''
-    for (const key of ['sessions', 'follow', 'contextTokens', 'welcomed', 'pendingSwitch']) {
+    for (const key of ['sessions', 'workspaces', 'workspaceIds', 'follow', 'contextTokens', 'welcomed', 'pendingSwitch']) {
       const value = state[key]
       state[key] = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
     }
@@ -429,7 +429,7 @@ export class WechatStore {
       bot.cursor = state.cursor ?? ''
       bot.seenMessageIds = [...(state.seenMessageIds ?? [])]
       bot.contextTokens = { ...(state.contextTokens ?? {}) }
-      for (const map of ['sessions', 'follow', 'pendingSwitch', 'models', 'reasoning', 'welcomed']) {
+      for (const map of ['sessions', 'workspaces', 'workspaceIds', 'follow', 'pendingSwitch', 'models', 'reasoning', 'welcomed']) {
         const value = state[map]
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           const rekeyed = {}
@@ -645,6 +645,40 @@ export class WechatStore {
       if (value === sessionId) return key
     }
     return null
+  }
+
+  // Navigation is a single durable change. Save the candidate before publishing
+  // any map entry and reject conflicts inside the same queue as other state writes.
+  async commitSelection(key, selection, busy) {
+    const previous = this.sessionFor(key)
+    await this.#enqueueWrite(async () => {
+      if (this.sessionFor(key) !== previous || busy()) {
+        throw Object.assign(new Error('selection busy'), { code: 'SELECTION_BUSY' })
+      }
+      const { workspace, projectId, sessionId, title } = selection
+      const holder = sessionId && this.conversationForSession(sessionId)
+      if (holder && holder !== key) throw Object.assign(new Error('already bound'), {code:'SESSION_TAKEN'})
+      // Upgrade a legacy path-only choice without resetting its follow or recap.
+      if (selection.pinOnly && (this.state.workspaceIds?.[key] || this.state.workspaces?.[key] !== workspace || previous !== sessionId)) {
+        throw Object.assign(new Error('selection changed'), {code:'SELECTION_BUSY'})
+      }
+      const changes = selection.pinOnly ? { workspaceIds: projectId } : {
+        workspaces: workspace, workspaceIds: projectId, sessions: sessionId, follow: null,
+        pendingSwitch: sessionId ? {sessionId, title, cwd:workspace, at:new Date().toISOString()} : null,
+      }
+      const apply = (state) => {
+        for (const [field, value] of Object.entries(changes)) {
+          state[field] = { ...state[field] }
+          if (value == null) delete state[field][key]
+          else state[field][key] = value
+        }
+      }
+      const candidate = { ...this.state }
+      apply(candidate)
+      await writeJsonAtomic(this.paths.state, candidate)
+      // Other keys can have in-memory updates queued while the rename is pending.
+      apply(this.state)
+    })
   }
 
   async setSession(conversationKey, sessionId) {

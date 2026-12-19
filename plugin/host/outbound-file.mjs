@@ -4,7 +4,7 @@ import { mkdirSync,mkdtempSync,realpathSync,lstatSync,openSync,closeSync,fstatSy
 const normalized=p=>process.platform==='win32'?path.resolve(p).toLowerCase():path.resolve(p)
 const inside=(root,file)=>{const rel=path.relative(normalized(root),normalized(file));return rel===''||rel!=='..'&&!rel.startsWith('..'+path.sep)&&!path.isAbsolute(rel)}
 const privateNames=new Set(['.git','.codex','.codexbridge','codex-wechat-desktop','codex-wechat-plugin','.ssh','.aws','.azure','.kube','.gnupg','.npmrc','.pypirc','.netrc','_netrc','config.toml','auth.json','credentials.json','credentials','id_rsa','id_ed25519'])
-export function prepareOutboundFile({given,project,mediaDir,stateDir,privateRoots=[],maxBytes}){
+function readOutboundFile({given,project,mediaDir,stateDir,privateRoots=[],maxBytes}){
  if(typeof given!=='string'||!path.isAbsolute(given))throw Error('Invalid output file path: requires absolute path')
  // Never resolve a UNC share or device namespace while preparing an approval.
  if(process.platform==='win32'&&!/^[a-z]:[\\/]/i.test(given))throw Error('Invalid output file path: local drive required')
@@ -29,12 +29,22 @@ export function prepareOutboundFile({given,project,mediaDir,stateDir,privateRoot
   bytes=buffer.subarray(0,count)
  }finally{if(fd!==undefined)closeSync(fd)}
  const outside=!received&&!inside(realpathSync(project),file)
+ return {original,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),outside,bytes}
+}
+// Review only metadata and the hash. Do not keep a file copy while waiting.
+export function inspectOutboundFile(options){
+ const {bytes,...info}=readOutboundFile(options)
+ return info
+}
+export function prepareOutboundFile(options){
+ const {stateDir}=options
+ const {bytes,...info}=readOutboundFile(options)
  const base=path.join(stateDir,'outbound');mkdirSync(base,{recursive:true,mode:0o700})
  if(lstatSync(base).isSymbolicLink()||normalized(realpathSync(base))!==normalized(base))throw Error('Invalid outbound snapshot directory')
- const folder=mkdtempSync(path.join(base,'transfer-')),frozen=path.join(folder,path.basename(file))
+ const folder=mkdtempSync(path.join(base,'transfer-')),frozen=path.join(folder,path.basename(info.original))
  const cleanup=()=>{try{unlinkSync(frozen)}catch(e){if(e.code!=='ENOENT')throw e}try{rmdirSync(folder)}catch(e){if(e.code!=='ENOENT')throw e}}
  try{writeFileSync(frozen,bytes,{mode:0o600,flag:'wx'})}catch(e){cleanup();throw e}
- return {path:frozen,original,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),outside,cleanup}
+ return {path:frozen,...info,cleanup}
 }
 function realpathOrOriginal(root){try{return realpathSync(root)}catch{return root}}
 export function outboundPreview(file,destination){

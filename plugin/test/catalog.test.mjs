@@ -76,6 +76,69 @@ test('native workspace lookup keeps empty project identity and rejects duplicate
   assert.throws(()=>f.catalog.findNativeProject(f.cwd),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
 });
 
+test('workspace choices retain each native ID and root, suppressing duplicate paths only within the same project',t=>{
+  const f=fixture(t);
+  const second=path.join(f.base,'second');fs.mkdirSync(second);
+  f.db.prepare('INSERT INTO projects VALUES (?,?)').run('project-2','Example');
+  const add=f.db.prepare('INSERT INTO project_roots VALUES (?,?,?)');
+  add.run('project-1',second,1);
+  add.run('project-2',f.cwd,0);
+  add.run('project-2',f.cwd+path.sep+'.',1);
+  f.catalog.registerWorkspace(f.cwd,'Local duplicate');
+  f.thread('first');
+  f.thread('second',{project:'project-2'});
+  f.thread('elsewhere',{cwd:second});
+  f.thread('legacy',{project:null});
+  f.thread('bad-root',{cwd:second,project:'project-2'});
+  const expected=[
+    ['project-1',f.cwd,['first','legacy']],
+    ['project-1',second,['elsewhere']],
+    ['project-2',f.cwd,['legacy','second']],
+  ];
+  for(const rows of [f.catalog.projects(),f.catalog.listWorkspaces(),f.catalog.nativeProjects()]){
+    assert.deepEqual(rows.map(row=>[row.nativeProjectId,row.path,row.sessionIds]),expected);
+  }
+  assert.deepEqual(f.catalog.threads({cwd:f.cwd}).map(row=>[row.id,row.nativeProjectId]),
+    [['first','project-1'],['legacy',undefined],['second','project-2']]);
+});
+
+test('registering a local alias does not claim chats carrying a desktop project ID',t=>{
+  const f=fixture(t);
+  f.thread('desktop-bound');
+  f.thread('older',{project:null});
+  const local=f.catalog.registerWorkspace(f.cwd,'Local alias');
+  assert.deepEqual(local.sessionIds,['older']);
+  assert.deepEqual(f.catalog.listWorkspaces().map(row=>row.nativeProjectId),['project-1']);
+});
+
+test('native lookup requires both selected identity and current root, even if a project disappeared',t=>{
+  const f=fixture(t);
+  f.db.prepare('INSERT INTO projects VALUES (?,?)').run('project-2','Same root');
+  f.db.prepare('INSERT INTO project_roots VALUES (?,?,?)').run('project-2',f.cwd,0);
+  assert.equal(f.catalog.findNativeProject(f.cwd,'project-2').title,'Same root');
+  assert.equal(f.catalog.findNativeProject(f.cwd,'project-1').title,'Example');
+  assert.throws(()=>f.catalog.findNativeProject(f.cwd),{code:'DESKTOP_PROJECT_AMBIGUOUS'});
+  const moved=path.join(f.base,'moved');fs.mkdirSync(moved);
+  f.db.prepare('UPDATE project_roots SET path=? WHERE project_id=?').run(moved,'project-2');
+  assert.equal(f.catalog.findNativeProject(moved,'project-2').path,moved);
+  for(const stale of ['project-2','missing','',null]){
+    assert.throws(()=>f.catalog.findNativeProject(f.cwd,stale),{code:'DESKTOP_PROJECT_CHANGED'});
+  }
+  f.db.exec('DELETE FROM project_roots');
+  assert.equal(f.catalog.findNativeProject(f.cwd),null);
+  assert.throws(()=>f.catalog.findNativeProject(f.cwd,'project-1'),{code:'DESKTOP_PROJECT_CHANGED'});
+});
+
+test('an incomplete desktop project index cannot silently hide a second owner of a root',t=>{
+  const f=fixture(t);
+  const add=f.db.prepare('INSERT INTO project_roots VALUES (?,?,?)');
+  for(let i=1;i<200;i++)add.run('project-1',f.cwd,i);
+  f.db.prepare('INSERT INTO projects VALUES (?,?)').run('project-2','Same root');
+  add.run('project-2',f.cwd,0);
+  assert.throws(()=>f.catalog.projects(),/unavailable/);
+  assert.throws(()=>f.catalog.findNativeProject(f.cwd),/unavailable/);
+});
+
 test('legacy history includes visible human and assistant text only', t => {
   const f=fixture(t); f.thread('one');
   fs.mkdirSync(path.join(f.codexHome,'sessions'));
